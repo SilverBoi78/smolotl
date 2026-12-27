@@ -74,6 +74,18 @@ impl Image {
         }
     }
 
+    /// Visits every pixel that is not clear, skipping empty tiles.
+    pub fn for_each_drawn(&self, mut visit: impl FnMut(Point, Pixel)) {
+        let across = self.width.div_ceil(TILE).max(1);
+        for (t, tile) in self.tiles.iter().enumerate() {
+            let Some(tile) = tile else { continue };
+            for (i, &value) in tile.iter().enumerate().filter(|(_, v)| **v != Pixel::CLEAR) {
+                let (x, y) = (t % across * TILE + i % TILE, t / across * TILE + i / TILE);
+                visit(Point { x: x as i32, y: y as i32 }, value);
+            }
+        }
+    }
+
     pub(crate) fn tile(&self, index: usize) -> Option<&Arc<Tile>> {
         self.tiles[index].as_ref()
     }

@@ -63,6 +63,11 @@ fn click(ui: &mut Ui, label: &str) {
     ui.run_steps(3);
 }
 
+fn answer(ui: &mut Ui, ask: Ask, choice: Option<PathBuf>) {
+    let ctx = ui.ctx.clone();
+    ui.state_mut().answer(&ctx, ask, choice);
+}
+
 fn home() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
@@ -197,7 +202,7 @@ fn new_artwork_asks_about_unsaved_work() {
     click(&mut ui, "Save");
     assert_eq!(ui.state_mut().ask.take(), Some(Ask::Save));
     let file = home.path().join("hero");
-    ui.state_mut().answer(Ask::Save, Some(file.clone()));
+    answer(&mut ui, Ask::Save, Some(file.clone()));
     ui.run_steps(2);
     assert_eq!(ui.state().editor.doc().width, 16);
     let saved = pixel_io::open(&file.with_extension(pixel_io::EXTENSION)).unwrap();
@@ -210,9 +215,9 @@ fn cancelling_the_file_window_keeps_the_work() {
     let mut ui = start(home.path(), None);
     drag(&mut ui, &[(1, 1)]);
     ui.state_mut().save_then(Next::Quit);
-    ui.state_mut().answer(Ask::Save, None);
-    let file = home.path().join("later.pixelart");
-    ui.state_mut().answer(Ask::Save, Some(file));
+    answer(&mut ui, Ask::Save, None);
+    let file = home.path().join("later.smolotl");
+    answer(&mut ui, Ask::Save, Some(file));
     ui.run_steps(2);
     assert!(!ui.state().quitting, "a later save must not quit");
 }
@@ -220,11 +225,11 @@ fn cancelling_the_file_window_keeps_the_work() {
 #[test]
 fn save_reopen_and_unsaved_marker() {
     let home = home();
-    let file = home.path().join("sprite.pixelart");
+    let file = home.path().join("sprite.smolotl");
     let mut ui = start(home.path(), None);
     drag(&mut ui, &[(1, 1), (8, 4)]);
     assert!(ui.state().is_unsaved());
-    ui.state_mut().answer(Ask::Save, Some(file.clone()));
+    answer(&mut ui, Ask::Save, Some(file.clone()));
     assert!(!ui.state().is_unsaved());
     drag(&mut ui, &[(20, 20)]);
     assert!(ui.state().is_unsaved());
@@ -240,7 +245,7 @@ fn save_reopen_and_unsaved_marker() {
 #[test]
 fn problems_with_files_are_explained() {
     let home = home();
-    let junk = home.path().join("junk.pixelart");
+    let junk = home.path().join("junk.smolotl");
     std::fs::write(&junk, "hello").unwrap();
     let mut ui = start(home.path(), None);
     drag(&mut ui, &[(1, 1)]);
@@ -248,9 +253,9 @@ fn problems_with_files_are_explained() {
     assert!(matches!(ui.state().dialog, Some(Dialog::Message { .. })));
     assert_eq!(color(&ui, 1, 1).a, 255, "the open artwork stays");
     // Adding the extension must not replace a file nobody was asked about.
-    ui.state_mut().answer(Ask::Save, Some(home.path().join("junk")));
+    answer(&mut ui, Ask::Save, Some(home.path().join("junk")));
     assert_eq!(std::fs::read(&junk).unwrap(), b"hello");
-    ui.state_mut().save_to(Path::new("/nowhere/at/all.pixelart"));
+    ui.state_mut().save_to(Path::new("/nowhere/at/all.smolotl"));
     assert!(ui.state().is_unsaved());
 }
 
@@ -267,7 +272,7 @@ fn a_png_opens_as_new_artwork_and_exports() {
     click(&mut ui, "Choose file…");
     assert_eq!(ui.state_mut().ask.take(), Some(Ask::Export(big.clone())));
     let out = home.path().join("big.png");
-    ui.state_mut().answer(Ask::Export(big), Some(out.clone()));
+    answer(&mut ui, Ask::Export(big), Some(out.clone()));
     let big = pixel_io::decode_png(&std::fs::read(out).unwrap()).unwrap();
     assert_eq!((big.width, big.height, big.colors[3], big.colors[4]), (8, 4, Color::rgb(1, 2, 3), Color::CLEAR));
 }
@@ -285,7 +290,7 @@ fn work_survives_a_crash() {
         std::fs::read_dir(&folder)
             .unwrap()
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "pixelart"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "smolotl"))
             .count()
     };
     while backups() == 0 {
@@ -310,7 +315,7 @@ fn work_survives_a_crash() {
     click(&mut ui, "Open it");
     assert_eq!(*ui.state().editor.doc(), doc);
     assert!(ui.state().is_unsaved() && ui.state().path.is_none());
-    ui.state_mut().answer(Ask::Save, Some(home.path().join("dragon")));
+    answer(&mut ui, Ask::Save, Some(home.path().join("dragon")));
     ui.run_steps(2);
     ui.state_mut().recovery.finish();
     assert_eq!(backups(), 0, "saved work needs no backup");
@@ -560,14 +565,14 @@ fn animations_export_as_sheet_and_gif() {
     // Data that belongs to something else is not replaced.
     let (png, json) = (home.path().join("hero.png"), home.path().join("hero.json"));
     std::fs::write(&json, "mine").unwrap();
-    ui.state_mut().answer(Ask::Export(sheet.clone()), Some(png.clone()));
+    answer(&mut ui, Ask::Export(sheet.clone()), Some(png.clone()));
     assert!(matches!(ui.state().dialog, Some(Dialog::Message { .. })) && !png.exists());
     assert_eq!(std::fs::read(&json).unwrap(), b"mine");
     std::fs::remove_file(&json).unwrap();
     ui.state_mut().dialog = None;
     for _ in 0..2 {
         // The second time replaces both.
-        ui.state_mut().answer(Ask::Export(sheet.clone()), Some(png.clone()));
+        answer(&mut ui, Ask::Export(sheet.clone()), Some(png.clone()));
         assert!(ui.state().dialog.is_none());
     }
     let image = pixel_io::decode_png(&std::fs::read(&png).unwrap()).unwrap();
@@ -579,8 +584,141 @@ fn animations_export_as_sheet_and_gif() {
     click(&mut ui, "Animated GIF");
     click(&mut ui, "Choose file…");
     let Some(Ask::Export(gif)) = ui.state_mut().ask.take() else { panic!() };
-    ui.state_mut().answer(Ask::Export(gif), Some(home.path().join("hero")));
+    answer(&mut ui, Ask::Export(gif), Some(home.path().join("hero")));
     assert!(std::fs::read(home.path().join("hero.gif")).unwrap().starts_with(b"GIF89a"));
+}
+
+fn menu(ui: &mut Ui, item: &str) {
+    click(ui, "Menu");
+    click(ui, item);
+}
+
+fn size(ui: &Ui) -> (usize, usize) {
+    (ui.state().editor.doc().width, ui.state().editor.doc().height)
+}
+
+fn set_number(ui: &mut Ui, label: &str, value: &str) {
+    ui.get_by_role_and_label(egui::accesskit::Role::SpinButton, label).click();
+    ui.run_steps(2);
+    press(ui, Modifiers::COMMAND, Key::A);
+    ui.event(egui::Event::Text(value.into()));
+    ui.run_steps(2);
+}
+
+#[test]
+fn the_canvas_can_change_size() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    menu(&mut ui, "Canvas size…");
+    set_number(&mut ui, "Width", "40");
+    click(&mut ui, "Top right");
+    click(&mut ui, "Change size");
+    assert_eq!((size(&ui), dots(&ui)), ((40, 32), vec![9, 10, 11]));
+    // Drawing lands under the pointer at the new size.
+    drag(&mut ui, &[(39, 31)]);
+    assert_eq!(color(&ui, 39, 31).a, 255);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!((size(&ui), dots(&ui)), ((32, 32), vec![1, 2, 3]));
+
+    menu(&mut ui, "Canvas size…");
+    click(&mut ui, "Scale the artwork");
+    set_number(&mut ui, "Width", "16");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert_eq!(size(&ui), (16, 16), "height follows, and Enter accepts");
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+
+    menu(&mut ui, "Trim empty edges");
+    assert_eq!((size(&ui), dots(&ui)), ((3, 1), vec![0, 1, 2]));
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    press(&mut ui, Modifiers::NONE, Key::M);
+    drag(&mut ui, &[(2, 0), (11, 4)]);
+    click(&mut ui, "Crop canvas to selection");
+    assert_eq!((size(&ui), dots(&ui)), ((10, 5), vec![-1, 0, 1]));
+}
+
+#[test]
+fn sheets_can_be_imported() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    let png = home.path().join("hero.png");
+    ui.state_mut().export_to(&png, &Export::default());
+    std::fs::remove_file(png.with_extension("json")).unwrap();
+    menu(&mut ui, "Import sprite sheet…");
+    click(&mut ui, "Don't save");
+    assert_eq!(ui.state_mut().ask.take(), Some(Ask::Sheet));
+    answer(&mut ui, Ask::Sheet, Some(png));
+    ui.run_steps(3);
+    set_number(&mut ui, "Frame width", "33");
+    assert!(ui.query_by_label_contains("2 across, 1 down").is_some());
+    set_number(&mut ui, "Frame width", "32");
+    click(&mut ui, "Import");
+    assert_eq!((dots(&ui), ui.state().name.as_str()), (vec![1, 2, 3], "hero"));
+    answer(&mut ui, Ask::Sheet, Some(home.path().join("missing.png")));
+    assert!(matches!(ui.state().dialog, Some(Dialog::Message { .. })));
+}
+
+#[test]
+fn palettes_open_and_save() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    let file = home.path().join("two.hex");
+    std::fs::write(&file, "ff0000\n0000ff\n").unwrap();
+    click(&mut ui, "Palette menu");
+    click(&mut ui, "Open palette…");
+    assert_eq!(ui.state_mut().ask.take(), Some(Ask::OpenPalette));
+    answer(&mut ui, Ask::OpenPalette, Some(file.clone()));
+    ui.run_steps(2);
+    let two = [Color::rgb(255, 0, 0), Color::rgb(0, 0, 255)];
+    assert_eq!(ui.state().editor.doc().palette, two);
+    for (name, saved) in [("mine", "mine.gpl"), ("other.hex", "other.hex")] {
+        answer(&mut ui, Ask::SavePalette, Some(home.path().join(name)));
+        assert_eq!(pixel_io::open_palette(&std::fs::read(home.path().join(saved)).unwrap()).unwrap(), two);
+    }
+    click(&mut ui, "#ff0000");
+    drag(&mut ui, &[(1, 1)]);
+    click(&mut ui, "Palette menu");
+    click(&mut ui, "Use this artwork's colours");
+    assert_eq!(ui.state().editor.doc().palette, two[..1]);
+    std::fs::write(&file, "not a palette").unwrap();
+    answer(&mut ui, Ask::OpenPalette, Some(file));
+    assert!(matches!(ui.state().dialog, Some(Dialog::Message { .. })));
+    assert_eq!(ui.state().editor.doc().palette, two[..1]);
+}
+
+#[test]
+fn a_colour_can_be_replaced_everywhere() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    let (ink, red) = (Color::rgb(0x1a, 0x1c, 0x2c), Color::rgb(0xb1, 0x3e, 0x53));
+    menu(&mut ui, "Replace colour…");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert!(ui.state().dialog.is_some(), "the same colour twice does nothing");
+    click(&mut ui, "Use #b13e53");
+    click(&mut ui, "Replace");
+    let e = &ui.state().editor;
+    let shown: Vec<_> =
+        (0..3).map(|i| flatten_pixel(e.doc(), e.doc().frames[i].id, Point { x: i as i32 + 1, y: 0 })).collect();
+    assert_eq!(shown, [red; 3]);
+    assert!(!e.doc().palette.contains(&ink) && e.doc().palette.len() == 15);
+    // From the palette: that swatch, with the current colour.
+    choose(&mut ui, "#5d275d", "Replace in artwork…");
+    click(&mut ui, "Change it in the palette too");
+    click(&mut ui, "Replace");
+    assert!(ui.state().notice.as_ref().unwrap().0.contains("Nothing there"));
+}
+
+#[test]
+fn repeating_artwork_wraps_drawing() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    press(&mut ui, Modifiers::NONE, Key::T);
+    drag(&mut ui, &[(30, 5), (33, 5)]);
+    let drawn: Vec<_> = (0..32).filter(|&x| color(&ui, x, 5).a > 0).collect();
+    assert_eq!(drawn, [0, 1, 30, 31]);
+    press(&mut ui, Modifiers::NONE, Key::T);
+    drag(&mut ui, &[(30, 9), (33, 9)]);
+    assert_eq!(color(&ui, 0, 9).a, 0);
 }
 
 #[test]
@@ -595,12 +733,21 @@ fn everything_fits_the_smallest_window() {
     press(&mut ui, Modifiers::COMMAND, Key::A);
     ui.run_steps(5);
     let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
-    for label in ["Select nothing", "Turn a quarter", "Add tag…", "Play", "Add layer", "Export", "Menu"] {
+    for label in
+        ["Deselect", "Turn a quarter", "Crop canvas to selection", "Add tag…", "Play", "Add layer", "Export", "Menu"]
+    {
         let rect = ui.get_by_label(label).rect();
         assert!(window.contains_rect(rect), "{label} {rect}");
     }
     let (colour, layers) = (ui.get_by_label("#1a1c2c").rect(), ui.get_by_label("Add layer").rect());
     assert!(colour.bottom() < layers.top(), "{colour} {layers}");
+    click(&mut ui, "Menu");
+    let quit = ui.get_by_label_contains("Quit");
+    quit.scroll_to_me();
+    ui.run_steps(30);
+    let quit = ui.get_by_label_contains("Quit").rect();
+    assert!(window.contains_rect(quit), "{quit}");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
     ui.state_mut().dialog = Some(Dialog::Shortcuts);
     ui.run_steps(5);
     let close = ui.get_by_label("Close").rect();
@@ -610,7 +757,7 @@ fn everything_fits_the_smallest_window() {
     }
 }
 
-/// `PIXEL_SHOTS=folder cargo test -p pixel-art-tool shots` saves pictures of the app.
+/// `PIXEL_SHOTS=folder cargo test -p smolotl shots` saves pictures of the app.
 #[test]
 fn shots() {
     let Some(folder) = std::env::var_os("PIXEL_SHOTS").map(PathBuf::from) else { return };
@@ -681,5 +828,27 @@ fn shots() {
     shoot(&mut ui, "export-animation.png");
     let sheet = Export { block: true, ..Default::default() };
     ui.state_mut().export_to(&folder.join("slime.png"), &sheet);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    menu(&mut ui, "Canvas size…");
+    shoot(&mut ui, "size.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    menu(&mut ui, "Replace colour…");
+    shoot(&mut ui, "replace.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    menu(&mut ui, "About Smolotl");
+    shoot(&mut ui, "about.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    press(&mut ui, Modifiers::NONE, Key::T);
+    shoot(&mut ui, "repeat.png");
+    press(&mut ui, Modifiers::NONE, Key::T);
+    click(&mut ui, "Palette menu");
+    shoot(&mut ui, "palette.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    click(&mut ui, "Menu");
+    shoot(&mut ui, "menu.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    answer(&mut ui, Ask::Sheet, Some(folder.join("slime.png")));
+    ui.run_steps(3);
+    shoot(&mut ui, "sheet.png");
     ui.state_mut().export_to(&folder.join("slime.gif"), &Export { kind: Kind::Gif, scale: 8, ..sheet });
 }

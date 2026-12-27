@@ -1,3 +1,4 @@
+use crate::adjust::{Scope, clean_palette};
 use crate::animation::Tag;
 use crate::color::{Color, ColorMode, DEFAULT_PALETTE, MAX_PALETTE, Pixel};
 use crate::composite::flatten_pixel;
@@ -46,6 +47,8 @@ pub struct Settings {
     pub shape_filled: bool,
     /// Fill only the connected area, rather than that colour everywhere.
     pub fill_connected: bool,
+    /// Drawing past an edge continues at the opposite one, for repeating art.
+    pub wrap: bool,
 }
 
 /// Copied pixels. Holds colours, so it can go to any document or program.
@@ -71,6 +74,32 @@ pub enum Command {
     Transform(Transform),
     AddColor(Color),
     RemoveColor(usize),
+    SetPalette(Vec<Color>),
+    /// Swaps one exact colour for another in the artwork, and in the palette
+    /// too if `palette` is set. A clear `to` erases.
+    ReplaceColor {
+        from: Color,
+        to: Color,
+        scope: Scope,
+        palette: bool,
+    },
+
+    /// New canvas size, with all artwork moved by (`dx`, `dy`).
+    ResizeCanvas {
+        width: usize,
+        height: usize,
+        dx: i32,
+        dy: i32,
+    },
+    /// Cuts the canvas down to the selection.
+    Crop,
+    /// Cuts off empty edges, keeping what any layer or frame shows.
+    Trim,
+    /// Stretches or shrinks all artwork along with the canvas.
+    ScaleArtwork {
+        width: usize,
+        height: usize,
+    },
 
     /// Adds an empty layer above the current one.
     AddLayer,
@@ -185,6 +214,7 @@ impl Editor {
                 shape: ShapeKind::Rectangle,
                 shape_filled: false,
                 fill_connected: true,
+                wrap: false,
             },
             layer: doc.layers[0].id,
             frame: doc.frames[0].id,
@@ -415,13 +445,50 @@ impl Editor {
                     doc.palette.remove(i);
                 }
             }
+            Command::SetPalette(colors) => self.state.doc.palette = clean_palette(colors),
             Command::Transform(t) => self.transform(t),
+            Command::ReplaceColor { from, to, scope, palette } => {
+                self.drop_floating();
+                let doc = &mut self.state.doc;
+                doc.replace_color(from, to, scope, place);
+                if palette && doc.mode == ColorMode::Rgba {
+                    let new = doc.palette.iter().map(|&c| if c == from { to } else { c });
+                    doc.palette = clean_palette(new.collect());
+                }
+            }
+            Command::ResizeCanvas { width, height, dx, dy } => {
+                self.drop_floating();
+                self.state.doc.resize_canvas(width, height, dx, dy);
+                self.after_resize(&origin);
+            }
+            Command::Crop | Command::Trim => {
+                self.drop_floating();
+                let trim = matches!(command, Command::Trim);
+                let area = if trim { self.state.doc.drawn_area() } else { self.state.selection };
+                if let Some(r) = area {
+                    self.state.doc.resize_canvas(r.w as usize, r.h as usize, -r.x, -r.y);
+                    self.after_resize(&origin);
+                }
+            }
+            Command::ScaleArtwork { width, height } => {
+                self.drop_floating();
+                self.state.doc.scale(width, height);
+                self.after_resize(&origin);
+            }
             other => {
                 self.drop_floating();
                 self.arrange(other);
             }
         }
         self.commit(origin, place);
+    }
+
+    /// Points remembered from before a size change no longer mean the same place.
+    fn after_resize(&mut self, origin: &State) {
+        if self.state.doc != origin.doc {
+            self.state.selection = None;
+            self.last_point = None;
+        }
     }
 
     /// Commands that change layers, frames and tags rather than pixels.
@@ -574,8 +641,15 @@ impl Editor {
         Pixel::encode(color, self.state.doc.mode, &self.state.doc.palette)
     }
 
+    /// Brings a point past the edge back in at the opposite one, if that is on.
+    fn wrapped(&self, p: Point) -> Point {
+        let doc = &self.state.doc;
+        if self.settings.wrap { pt(p.x.rem_euclid(doc.width as i32), p.y.rem_euclid(doc.height as i32)) } else { p }
+    }
+
     /// Changes one pixel of the current layer, if the selection allows it.
     fn plot(&mut self, p: Point, value: Pixel) {
+        let p = self.wrapped(p);
         let doc = &self.state.doc;
         // Clearing an empty cel must not create an image, or it would count as a change.
         let pointless = value == Pixel::CLEAR && doc.image(self.layer, self.frame).is_none();
@@ -590,7 +664,7 @@ impl Editor {
             self.plot(p, stroke.pixel);
         }
         if stroke.brush.len() == 1 {
-            *stroke.drawn.entry(at).or_default() += 1;
+            *stroke.drawn.entry(self.wrapped(at)).or_default() += 1;
         }
     }
 
@@ -602,6 +676,7 @@ impl Editor {
                 (b.x == middle.x || b.y == middle.y) && (p.x == middle.x || p.y == middle.y) && b.x != p.x && b.y != p.y
             });
             if corner {
+                let middle = self.wrapped(middle);
                 let count = stroke.drawn.entry(middle).or_default();
                 *count -= 1;
                 if *count == 0 {
@@ -657,6 +732,9 @@ impl Editor {
     }
 
     fn fill(&mut self, at: Point) {
+        let at = self.wrapped(at);
+        let wrap = self.settings.wrap;
+        let canvas = self.state.doc.bounds();
         let area = self.canvas_selection();
         if !area.is_some_and(|a| a.contains(at)) {
             return;
@@ -696,13 +774,22 @@ impl Editor {
                     }
                     *was = is;
                 }
+                if wrap {
+                    let across = [
+                        (x == 0, pt(canvas.w - 1, p.y)),
+                        (x == canvas.w - 1, pt(0, p.y)),
+                        (p.y == 0, pt(x, canvas.h - 1)),
+                        (p.y == canvas.h - 1, pt(x, 0)),
+                    ];
+                    todo.extend(across.into_iter().filter(|a| a.0 && area.contains(a.1)).map(|a| a.1));
+                }
                 x += 1;
             }
         }
     }
 
     fn pick(&mut self, at: Point) {
-        let c = flatten_pixel(&self.state.doc, self.frame, at);
+        let c = flatten_pixel(&self.state.doc, self.frame, self.wrapped(at));
         if c.a != 0 {
             self.settings.color = c;
         }
@@ -1161,6 +1248,96 @@ mod tests {
 
     /// Any sequence of edits, fully undone, restores every earlier picture.
     #[test]
+    fn canvas_can_grow_shrink_and_be_cropped() {
+        let mut e = editor(4, 3);
+        stroke(&mut e, Tool::Pencil, &[(1, 1), (2, 1)]);
+        e.run(Command::AddFrame { copy: false });
+        stroke(&mut e, Tool::Pencil, &[(3, 2)]);
+        let first = e.doc().frames[0].id;
+        e.run(Command::ResizeCanvas { width: 5, height: 4, dx: 1, dy: 1 });
+        assert_eq!(show(&e), ".....\n.....\n.....\n....R");
+        e.go_to_frame(first);
+        assert_eq!(show(&e), ".....\n.....\n..RR.\n.....");
+        e.run(Command::Trim);
+        assert_eq!(show(&e), "RR.\n...", "room for both frames stays");
+        e.run(Command::Undo);
+        stroke(&mut e, Tool::Select, &[(3, 1), (4, 3)]);
+        e.run(Command::Crop);
+        assert_eq!((show(&e).as_str(), e.selection()), ("..\nR.\n..", None));
+        let steps = e.undo.len();
+        for useless in [
+            Command::Crop,
+            Command::ResizeCanvas { width: 0, height: 3, dx: 0, dy: 0 },
+            Command::ResizeCanvas { width: 2, height: 3, dx: 0, dy: 0 },
+            Command::ScaleArtwork { width: 2, height: 99999 },
+        ] {
+            e.run(useless);
+        }
+        assert_eq!(e.undo.len(), steps);
+        let mut empty = editor(3, 3);
+        empty.run(Command::Trim);
+        assert_eq!((empty.doc().width, empty.can_undo()), (3, false), "nothing drawn, nothing to trim to");
+    }
+
+    #[test]
+    fn scaling_repeats_pixels_and_comes_back() {
+        let mut e = editor(3, 2);
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        stroke(&mut e, Tool::Pencil, &[(2, 1)]);
+        let before = show(&e);
+        e.run(Command::ScaleArtwork { width: 6, height: 4 });
+        assert_eq!(show(&e), "RR....\nRR....\n....RR\n....RR");
+        e.run(Command::ScaleArtwork { width: 3, height: 2 });
+        assert_eq!(show(&e), before);
+    }
+
+    #[test]
+    fn colours_are_replaced_where_asked() {
+        let mut e = editor(2, 1);
+        e.run(Command::SetPalette(vec![RED, BLUE, RED, Color::CLEAR]));
+        assert_eq!(e.doc().palette, [RED, BLUE]);
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        e.run(Command::AddFrame { copy: true });
+        e.run(Command::AddLayer);
+        stroke(&mut e, Tool::Pencil, &[(1, 0)]);
+        let first = e.doc().frames[0].id;
+        let shown = |e: &mut Editor, scope| {
+            e.run(Command::ReplaceColor { from: RED, to: BLUE, scope, palette: false });
+            let here = show(e);
+            let back = e.frame();
+            e.go_to_frame(first);
+            let there = show(e);
+            e.go_to_frame(back);
+            e.run(Command::Undo);
+            (here, there)
+        };
+        assert_eq!(shown(&mut e, Scope::Layer), ("RB".into(), "R.".into()));
+        assert_eq!(shown(&mut e, Scope::Frame), ("BB".into(), "R.".into()));
+        assert_eq!(shown(&mut e, Scope::Everything), ("BB".into(), "B.".into()));
+        e.run(Command::ReplaceColor { from: RED, to: BLUE, scope: Scope::Frame, palette: true });
+        assert_eq!(e.doc().palette, [BLUE], "no repeats");
+        assert_eq!(e.doc().used_colors(), [BLUE, RED]);
+    }
+
+    #[test]
+    fn drawing_can_continue_at_the_opposite_edge() {
+        let mut e = editor(4, 4);
+        e.settings.wrap = true;
+        stroke(&mut e, Tool::Pencil, &[(3, 0), (5, 0)]);
+        stroke(&mut e, Tool::Pencil, &[(-1, -2)]);
+        assert_eq!(show(&e), "RR.R\n....\n...R\n....");
+        // Filling the background goes around the corner too.
+        let mut e = editor(4, 3);
+        stroke(&mut e, Tool::Pencil, &[(1, 0), (1, 2)]);
+        stroke(&mut e, Tool::Pencil, &[(3, 0), (3, 2)]);
+        e.settings.color = BLUE;
+        e.settings.wrap = true;
+        stroke(&mut e, Tool::Eraser, &[(3, 1)]);
+        stroke(&mut e, Tool::Fill, &[(6, 1)]);
+        assert_eq!(show(&e), "BRBR\nBRBB\nBRBR");
+    }
+
+    #[test]
     fn random_edits_undo_and_redo_exactly() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut rnd = move |n: i32| {
@@ -1180,7 +1357,8 @@ mod tests {
                 e.settings.shape_filled = rnd(2) == 0;
                 let mut at = || (rnd(90) - 10, rnd(86) - 10);
                 let points = [at(), at(), at()];
-                match rnd(30) {
+                e.settings.wrap = rnd(3) == 0;
+                match rnd(36) {
                     0 => e.run(Command::Delete),
                     1 => e.run(Command::Deselect),
                     2 => e.run(Command::Nudge(rnd(20) - 10, rnd(20) - 10)),
@@ -1218,6 +1396,19 @@ mod tests {
                     }
                     24 => e.go_to_frame(e.doc().frames[rnd(9) as usize % e.doc().frames.len()].id),
                     25 => e.go_to_layer(e.doc().layers[rnd(9) as usize % e.doc().layers.len()].id),
+                    26 => {
+                        let (width, height) = (1 + rnd(140) as usize, 1 + rnd(140) as usize);
+                        e.run(Command::ResizeCanvas { width, height, dx: rnd(40) - 20, dy: rnd(40) - 20 })
+                    }
+                    27 => e.run(Command::Crop),
+                    28 => e.run(Command::Trim),
+                    29 => e.run(Command::ScaleArtwork { width: 1 + rnd(140) as usize, height: 1 + rnd(140) as usize }),
+                    30 => {
+                        let scope = [Scope::Layer, Scope::Frame, Scope::Everything][rnd(3) as usize];
+                        let from = *e.doc().used_colors().first().unwrap_or(&RED);
+                        e.run(Command::ReplaceColor { from, to: BLUE, scope, palette: rnd(2) == 0 })
+                    }
+                    31 => e.run(Command::SetPalette(e.doc().used_colors())),
                     _ => stroke(&mut e, Tool::Pencil, &points),
                 }
                 assert!(e.undo.len() <= steps + 1, "one action is one step");

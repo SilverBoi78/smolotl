@@ -3,18 +3,25 @@
 mod animation_file;
 mod atomic;
 mod image_file;
+mod palette_file;
 mod project;
+mod sheet_import;
 
 pub use animation_file::{SpriteSheet, export_gif, export_sheet};
 pub use atomic::write_atomically;
 pub use image_file::{MAX_EXPORT_SIZE, decode_png, document_from_clip, encode_png, export_png};
+pub use palette_file::{PALETTE_EXTENSIONS, open_palette, write_palette};
 pub use project::{read_project, write_project};
+pub use sheet_import::{Grid, cut_sheet, decode_sheet};
 
 use pixel_core::Document;
 use std::path::Path;
 
-/// File extension of projects, without the dot. Follows the working title.
-pub const EXTENSION: &str = "pixelart";
+pub const APP_NAME: &str = "Smolotl";
+/// For folders and the desktop. Package names in `crates/app` and CI match it.
+pub const APP_ID: &str = "smolotl";
+/// File extension of projects, without the dot.
+pub const EXTENSION: &str = "smolotl";
 
 /// Says what went wrong in words that can be shown to a user.
 #[derive(Debug)]

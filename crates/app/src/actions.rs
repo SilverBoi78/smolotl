@@ -19,6 +19,10 @@ pub enum Action {
     Delete,
     Nudge(i32, i32),
     Transform(Transform),
+    Crop,
+    Trim,
+    CanvasSize,
+    ReplaceColor,
     Play,
     PreviousFrame,
     NextFrame,
@@ -26,6 +30,7 @@ pub enum Action {
     Onion,
     New,
     Open,
+    ImportSheet,
     Save,
     SaveAs,
     Export,
@@ -33,6 +38,7 @@ pub enum Action {
     ZoomOut,
     Fit,
     Grid,
+    Repeat,
     Quit,
 }
 
@@ -91,6 +97,7 @@ pub const SHORTCUTS: &[(Action, &str, Modifiers, Key)] = &[
     (Action::ZoomOut, "Zoom out", NONE, Key::Minus),
     (Action::Fit, "Fit canvas in window", NONE, Key::Num0),
     (Action::Grid, "Pixel grid", NONE, Key::Quote),
+    (Action::Repeat, "Repeat artwork", NONE, Key::T),
     (Action::Quit, "Quit", CTRL, Key::Q),
 ];
 

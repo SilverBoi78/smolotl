@@ -20,6 +20,8 @@ pub struct View<'a> {
     pub tool: Tool,
     pub grid: bool,
     pub onion: bool,
+    /// Draw copies of the artwork all around it.
+    pub repeat: bool,
     /// Frame of the running preview.
     pub playing: Option<FrameId>,
     pub theme: &'a Theme,
@@ -38,6 +40,8 @@ pub struct Canvas {
     /// Fit the picture in the window on the next frame.
     fit: bool,
     area: Rect,
+    /// Canvas size last shown, to notice a change.
+    size: Vec2,
     scrolled: f32,
     texture: Option<TextureHandle>,
     checker: TextureHandle,
@@ -56,6 +60,7 @@ impl Canvas {
             pan: Vec2::ZERO,
             fit: true,
             area: Rect::ZERO,
+            size: Vec2::ZERO,
             scrolled: 0.0,
             texture: None,
             checker: ctx.load_texture("checker", ColorImage::new([2, 2], vec![a, b, b, a]), options),
@@ -106,14 +111,19 @@ impl Canvas {
         let ppp = ctx.pixels_per_point();
         let size = vec2(editor.doc().width as f32, editor.doc().height as f32);
         self.area = area;
+        if std::mem::replace(&mut self.size, size) != size {
+            self.fit = true;
+        }
         if self.fit {
             self.fit = false;
             self.pan = Vec2::ZERO;
-            let room = area.size() * ppp * 0.92 / size;
+            // Enough of the copies to see how the edges join.
+            let shown = if view.repeat { size * 2.0 } else { size };
+            let room = area.size() * ppp * 0.92 / shown;
             self.zoom = *ZOOMS.iter().rev().find(|&&z| z <= room.min_elem()).unwrap_or(&ZOOMS[0]);
         }
 
-        self.navigate(&ctx, &response, size);
+        self.navigate(&ctx, &response, if view.repeat { size * 3.0 } else { size });
         let rect = self.placement(size, ppp);
         let cell = self.zoom / ppp;
         let to_pixel = |p: Pos2| Point {
@@ -121,25 +131,36 @@ impl Canvas {
             y: ((p.y - rect.min.y) / cell).floor() as i32,
         };
         let hover = response.hover_pos().filter(|_| response.hovered());
-        self.hover = hover.map(to_pixel).filter(|&p| editor.doc().contains(p));
+        let (w, h) = (editor.doc().width as i32, editor.doc().height as i32);
+        let wrap = |p: Point| Point { x: p.x.rem_euclid(w), y: p.y.rem_euclid(h) };
+        let hover_pixel = hover.map(to_pixel).map(|p| if view.repeat { wrap(p) } else { p });
+        self.hover = hover_pixel.filter(|&p| editor.doc().contains(p));
         let refused = self.draw_with_pointer(&ctx, &response, editor, view, to_pixel);
 
         self.upload(&ctx, editor, view);
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0.0, theme.back);
-        painter.rect_filled(rect.expand(2.0), 0.0, theme.line);
+        let everything = if view.repeat { rect.expand2(rect.size()) } else { rect };
+        painter.rect_filled(everything.expand(2.0), 0.0, theme.line);
         // Checks line up with the artwork's pixels, and stay large enough to be calm.
         let mut check = cell;
         while check < 24.0 {
             check *= 2.0;
         }
-        let checks = Rect::from_min_size(Pos2::ZERO, rect.size() / check / 2.0);
-        painter.image(self.checker.id(), rect, checks, Color32::WHITE);
+        let checks = Rect::from_min_size(Pos2::ZERO, everything.size() / check / 2.0);
+        painter.image(self.checker.id(), everything, checks, Color32::WHITE);
         if let Some(t) = &self.texture {
-            painter.image(t.id(), rect, FULL, Color32::WHITE);
+            let around = if view.repeat { -1..=1 } else { 0..=0 };
+            for (x, y) in around.clone().flat_map(|y| around.clone().map(move |x| (x, y))) {
+                let copy = rect.translate(rect.size() * vec2(x as f32, y as f32));
+                painter.image(t.id(), copy, FULL, Color32::WHITE);
+            }
         }
         if grid && self.zoom >= 8.0 {
-            draw_grid(&painter, rect.intersect(area), rect.min, cell, ppp);
+            draw_grid(&painter, everything.intersect(area), rect.min, cell, ppp);
+        }
+        if view.repeat {
+            dashes(&painter, rect);
         }
         if let Some(s) = editor.selection().filter(|_| view.playing.is_none()) {
             let at = |x: i32, y: i32| rect.min + vec2(x as f32, y as f32) * cell;

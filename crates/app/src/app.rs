@@ -1,9 +1,11 @@
 use crate::actions::{self, Action};
+use crate::adjust::{CanvasSize, Replace};
 use crate::canvas::{Canvas, Refused, View};
 use crate::clipboard::Clipboard;
 use crate::dialogs::Dialog;
 use crate::export::Export;
 use crate::icons::Icons;
+use crate::mascot::Mascot;
 use crate::playback::Playback;
 use crate::recovery::Recovery;
 use crate::settings::{Folders, Preferences};
@@ -25,6 +27,7 @@ pub enum Next {
     },
     /// Ask which file.
     ChooseFile,
+    ChooseSheet,
     Open(PathBuf),
     /// Backup number in `Recovery::found`.
     Recover(usize),
@@ -37,6 +40,9 @@ pub enum Ask {
     Open,
     Save,
     Export(Export),
+    Sheet,
+    OpenPalette,
+    SavePalette,
 }
 
 /// The question and the chosen file, if any.
@@ -48,6 +54,10 @@ pub struct App {
     pub canvas: Canvas,
     pub icons: Icons,
     pub thumbs: Thumbs,
+    /// Loaded when first shown.
+    pub mascot: Option<Mascot>,
+    /// Show copies of the artwork around it, and draw across its edges.
+    pub repeat: bool,
     pub playback: Option<Playback>,
     /// Frame the preview shows now.
     pub playing: Option<FrameId>,
@@ -93,6 +103,8 @@ impl App {
             canvas: Canvas::new(ctx),
             icons: Icons::load(ctx),
             thumbs: Thumbs::default(),
+            mascot: None,
+            repeat: false,
             playback: None,
             playing: None,
             scrolled_to: None,
@@ -151,7 +163,7 @@ impl App {
 
     pub fn act(&mut self, action: Action) {
         // Only looking around leaves the preview running.
-        let looking = matches!(action, Action::ZoomIn | Action::ZoomOut | Action::Fit | Action::Grid);
+        let looking = matches!(action, Action::ZoomIn | Action::ZoomOut | Action::Fit | Action::Grid | Action::Repeat);
         let was_playing = !looking && self.playback.take().is_some();
         match action {
             Action::Escape if was_playing => {}
@@ -169,6 +181,19 @@ impl App {
             Action::AddFrame => self.editor.run(Command::AddFrame { copy: true }),
             Action::Onion => self.change_prefs(|p| p.onion = !p.onion),
             Action::Transform(t) => self.editor.run(Command::Transform(t)),
+            Action::Crop => self.editor.run(Command::Crop),
+            Action::Trim => self.editor.run(Command::Trim),
+            Action::CanvasSize => self.dialog = Some(Dialog::Size(CanvasSize::new(self.editor.doc()))),
+            Action::ReplaceColor => {
+                let now = self.editor.settings.color;
+                self.dialog = Some(Dialog::Replace(Replace::new(self.editor.doc(), now, now)));
+            }
+            Action::Repeat => {
+                self.repeat = !self.repeat;
+                self.editor.release();
+                self.editor.settings.wrap = self.repeat;
+                self.canvas.fit();
+            }
             Action::Tool(tool) => self.tool = tool,
             Action::Smaller => self.editor.settings.size = (self.editor.settings.size - 1).max(1),
             Action::Bigger => self.editor.settings.size = (self.editor.settings.size + 1).min(MAX_BRUSH),
@@ -198,6 +223,7 @@ impl App {
                 self.dialog = Some(Dialog::New { width: self.editor.doc().width, height: self.editor.doc().height })
             }
             Action::Open => self.request(Next::ChooseFile),
+            Action::ImportSheet => self.request(Next::ChooseSheet),
             Action::Save => self.save(),
             Action::SaveAs => self.ask = Some(Ask::Save),
             Action::Export => self.dialog = Some(Dialog::Export(self.export.suited_to(self.editor.doc()))),
@@ -224,13 +250,14 @@ impl App {
         match next {
             Next::New { width, height } => self.replace(Document::new(width, height), None, "Untitled".into()),
             Next::ChooseFile => self.ask = Some(Ask::Open),
+            Next::ChooseSheet => self.ask = Some(Ask::Sheet),
             Next::Open(path) => self.open(&path),
             Next::Recover(i) => self.recover(i),
             Next::Quit => self.quitting = true,
         }
     }
 
-    fn replace(&mut self, doc: Document, path: Option<PathBuf>, name: String) {
+    pub fn replace(&mut self, doc: Document, path: Option<PathBuf>, name: String) {
         self.recovery.clear();
         self.thumbs.clear();
         (self.playback, self.renaming, self.scrolled_to) = (None, None, None);
@@ -306,13 +333,17 @@ impl App {
     }
 
     /// The file window was closed, with or without a choice.
-    pub fn answer(&mut self, ask: Ask, choice: Option<PathBuf>) {
+    pub fn answer(&mut self, ctx: &egui::Context, ask: Ask, choice: Option<PathBuf>) {
         let Some(path) = choice else {
             self.after_save = None;
             return;
         };
         let extension = match &ask {
             Ask::Open => return self.open(&path),
+            Ask::Sheet => return self.open_sheet(ctx, &path),
+            Ask::OpenPalette => return self.open_palette(&path),
+            Ask::SavePalette if has_extension(&path, "hex") => "hex",
+            Ask::SavePalette => "gpl",
             Ask::Save => EXTENSION,
             Ask::Export(export) => export.extension(),
         };
@@ -330,6 +361,7 @@ impl App {
         }
         match ask {
             Ask::Export(export) => self.export_to(&full, &export),
+            Ask::SavePalette => self.save_palette(&full),
             _ => self.save_to(&full),
         }
     }
@@ -342,9 +374,15 @@ impl App {
         }
         window = match &ask {
             Ask::Open => window.add_filter("Artwork", &[EXTENSION, "png"]),
-            Ask::Save => {
-                window.add_filter("Pixel art project", &[EXTENSION]).set_file_name(format!("{}.{EXTENSION}", self.name))
-            }
+            Ask::Sheet => window.add_filter("Sprite sheet", &["png"]),
+            Ask::OpenPalette => window.add_filter("Palette", &pixel_io::PALETTE_EXTENSIONS),
+            Ask::SavePalette => window
+                .add_filter("GIMP palette", &["gpl"])
+                .add_filter("Hex list", &["hex"])
+                .set_file_name(format!("{}.gpl", self.name)),
+            Ask::Save => window
+                .add_filter(format!("{} project", crate::APP_NAME), &[EXTENSION])
+                .set_file_name(format!("{}.{EXTENSION}", self.name)),
             Ask::Export(e) => {
                 window.add_filter("Image", &[e.extension()]).set_file_name(format!("{}.{}", self.name, e.extension()))
             }
@@ -352,7 +390,8 @@ impl App {
         self.asking = true;
         let (tx, ctx) = (self.answers.0.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let choice = if ask == Ask::Open { window.pick_file() } else { window.save_file() };
+            let opening = matches!(ask, Ask::Open | Ask::Sheet | Ask::OpenPalette);
+            let choice = if opening { window.pick_file() } else { window.save_file() };
             let _ = tx.send((ask, choice));
             ctx.request_repaint();
         });
@@ -381,6 +420,7 @@ impl App {
             tool: self.tool,
             grid: self.prefs.grid,
             onion: self.prefs.onion,
+            repeat: self.repeat,
             playing: self.playing,
             theme: self.theme(),
         };
@@ -394,7 +434,7 @@ impl App {
     fn housekeeping(&mut self, ctx: &egui::Context) {
         while let Ok((ask, choice)) = self.answers.1.try_recv() {
             self.asking = false;
-            self.answer(ask, choice);
+            self.answer(ctx, ask, choice);
         }
         if self.dialog.is_none()
             && let Some(file) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))

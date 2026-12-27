@@ -1,5 +1,5 @@
 [package]
-name = "pixel-art-tool"
+name = "smolotl"
 description = "A calm pixel-art editor for Linux and Windows."
 license = "GPL-3.0-or-later"
 version.workspace = true

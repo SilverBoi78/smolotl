@@ -12,6 +12,7 @@ pub struct Thumbs(HashMap<(FrameId, Option<LayerId>), (Key, TextureHandle)>);
 
 /// Everything a picture depends on.
 struct Key {
+    size: (usize, usize),
     images: Vec<(u8, Option<Arc<Image>>)>,
     palette: Vec<Color>,
 }
@@ -23,7 +24,8 @@ impl PartialEq for Key {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        self.images.len() == o.images.len()
+        self.size == o.size
+            && self.images.len() == o.images.len()
             && self.images.iter().zip(&o.images).all(|(a, b)| a.0 == b.0 && same(&a.1, &b.1))
             && self.palette == o.palette
     }
@@ -37,6 +39,7 @@ impl Thumbs {
     /// One frame: all visible layers, or a single one.
     pub fn get(&mut self, ctx: &Context, doc: &Document, frame: FrameId, layer: Option<LayerId>) -> TextureHandle {
         let key = Key {
+            size: (doc.width, doc.height),
             images: match layer {
                 Some(l) => vec![(255, doc.image(l, frame).cloned())],
                 None => {

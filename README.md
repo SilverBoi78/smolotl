@@ -1,6 +1,8 @@
-# Pixel Art Tool
+# Smolotl
 
-*Working title.* A calm, open-source pixel-art editor for Linux and Windows, written in Rust. For sprites, animations and other game graphics.
+<img src="assets/mascot.gif" alt="Smolotl's mascot, a small pink axolotl" width="96" height="96">
+
+A calm, open-source pixel-art editor for Linux and Windows, written in Rust. For sprites, animations and other game graphics.
 
 **Early days.** You can draw and animate sprites, and export them for a game. See [the plan](PLAN.md) for what comes next.
 
@@ -21,8 +23,10 @@ You can also give it a project or PNG to open: `cargo run --release -- picture.p
 - Animation: frames with their own timing, onion skin, playback, named tags, and drawings shared between frames
 - Undo for everything that changes the artwork
 - Copy and paste, also with other programs
-- Editable palette
-- Projects and PNG import
+- Editable palettes, and opening and saving palette files as found on [Lospec](https://lospec.com/palette-list)
+- Resizing, cropping and scaling the canvas, and replacing a colour in the whole animation
+- Repeating view for tiles, with drawing that wraps around the edges
+- Projects, PNG import, and sprite sheets cut into frames
 - Export as PNG, animated GIF, or sprite sheet with Aseprite-style JSON, at 1× or enlarged
 - Automatic backups of unsaved work, offered again after a crash
 - Dark and light themes
@@ -31,20 +35,21 @@ All shortcuts are in the menu under *Keyboard and mouse*.
 
 ## Project files
 
-A `.pixelart` file is a zip with a readable `manifest.json` and ordinary PNGs. If this program ever disappears, your art will not.
+A `.smolotl` file is a zip with a readable `manifest.json` and ordinary PNGs. If this program ever disappears, your art will not.
 
 ## Code
 
 | Folder | What it does |
 |---|---|
 | `crates/core` | Artwork, tools and undo. Knows nothing about windows or files. |
-| `crates/io` | Reads and writes projects, PNGs, GIFs and sprite sheets. |
+| `crates/io` | Reads and writes projects, PNGs, GIFs, sprite sheets and palettes. |
 | `crates/app` | The program you see. |
+| `assets` | The mascot, drawn as an ordinary project you can open. |
 | `prototypes` | Experiments that are not part of the program. |
 
 Before sending a change: `cargo fmt --all`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 
-To save pictures of the interface: `PIXEL_SHOTS=some/folder cargo test -p pixel-art-tool shots`
+To save pictures of the interface: `PIXEL_SHOTS=some/folder cargo test -p smolotl shots`
 
 ## Licence
 

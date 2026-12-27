@@ -1,6 +1,6 @@
-# Pixel-art tool: plan
+# Smolotl: plan
 
-Status: Milestone 1 is being built (2026-12-27). Name to be decided; "Pixel Art Tool" is a working title.
+Status: Milestone 2 is being finished (2026-12-27). The mascot is an axolotl, kept in `assets/mascot.smolotl`. The name is set in `crates/io/src/lib.rs`; the package in `crates/app`, CI, the mascot file, README and MIT licence follow it.
 
 ## 1. What we are building
 
@@ -143,9 +143,9 @@ Canvas, zoom and pan; the six tools with pixel-perfect lines; palette; undo/redo
 
 ### 2. Animate → first public release (0.1) (in progress)
 
-Built: everything below. An exported sprite sheet plays correctly in Godot 4.8 through a small script that reads its JSON (checked 2026-12-27). Still to do: the same in Bevy, use it by hand on Linux and Windows, and choose a name before the release.
+Built: everything below. An exported sprite sheet plays correctly in Godot 4.8 through a small script that reads its JSON (checked 2026-12-27). Still to do: the same in Bevy, and use it by hand on Linux and Windows.
 
-Layers with opacity and visibility; timeline, onion skin, playback, tags, linked cels, per-frame timing; selection move, flip and rotate; GIF export; sprite sheet with Aseprite-style JSON so existing engine importers can work.
+Layers with opacity and visibility; timeline, onion skin, playback, tags, linked cels, per-frame timing; selection move, flip and rotate; canvas resizing, cropping and scaling; replacing a colour; palette files; sprite-sheet import; repeating view; GIF export; sprite sheet with Aseprite-style JSON so existing engine importers can work.
 
 **Done when:** a walk cycle made here plays in Godot and Bevy.
 

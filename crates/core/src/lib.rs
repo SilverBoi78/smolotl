@@ -4,6 +4,7 @@
 //! `press`, `drag` and `release`, everything else through [`Command`]. The
 //! mouse, shortcuts, tests and any later input device share that one path.
 
+mod adjust;
 mod animation;
 mod color;
 mod composite;
@@ -13,6 +14,7 @@ mod geometry;
 mod image;
 mod raster;
 
+pub use adjust::Scope;
 pub use animation::{Direction, Tag};
 pub use color::{Color, ColorMode, DEFAULT_PALETTE, MAX_PALETTE, Pixel};
 pub use composite::{Compositor, flatten, flatten_pixel};

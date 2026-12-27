@@ -2,12 +2,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod actions;
+mod adjust;
 mod app;
 mod canvas;
 mod clipboard;
 mod dialogs;
 mod export;
 mod icons;
+mod mascot;
 mod panels;
 mod playback;
 mod recovery;
@@ -20,15 +22,14 @@ mod timeline;
 
 use eframe::egui;
 
-/// Working title. The file extension in `pixel-io` and the app id go with it.
-pub const APP_NAME: &str = "Pixel Art Tool";
-pub const APP_ID: &str = "pixel-art-tool";
+pub use pixel_io::{APP_ID, APP_NAME};
 
 fn main() -> eframe::Result {
     let file = std::env::args_os().nth(1).map(Into::into);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
+            .with_icon(mascot::window_icon())
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([720.0, 480.0]),
         // Ctrl+C and friends act on artwork, so the app handles them itself.

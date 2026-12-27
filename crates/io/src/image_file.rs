@@ -17,12 +17,16 @@ pub fn encode_png(width: usize, height: usize, colors: &[Color]) -> Result<Vec<u
 
 /// Any still PNG, up to the largest canvas size.
 pub fn decode_png(bytes: &[u8]) -> Result<Clip> {
+    decode_png_within(bytes, MAX_SIZE, MAX_SIZE * MAX_SIZE)
+}
+
+pub(crate) fn decode_png_within(bytes: &[u8], longest: usize, most_pixels: usize) -> Result<Clip> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let header = decoder.read_header_info().map_err(invalid)?;
     let (width, height) = (header.width as usize, header.height as usize);
-    if width > MAX_SIZE || height > MAX_SIZE {
-        return Err(invalid(format!("it is {width} × {height}, and the largest size is {MAX_SIZE} × {MAX_SIZE}")));
+    if width > longest || height > longest || width * height > most_pixels {
+        return Err(invalid(format!("it is {width} × {height} pixels, which is too large")));
     }
     let mut reader = decoder.read_info().map_err(invalid)?;
     let size = reader.output_buffer_size().ok_or_else(|| invalid("it is too large"))?;
@@ -62,28 +66,33 @@ pub(crate) fn enlarge(small: &[Color], width: usize, scale: usize) -> Vec<Color>
 /// A new document holding a picture. Its palette comes from the picture if
 /// that has few enough colours to be a palette.
 pub fn document_from_clip(clip: &Clip) -> Result<Document> {
-    const MOST: usize = 64;
     if clip.width == 0 || clip.height == 0 || clip.width > MAX_SIZE || clip.height > MAX_SIZE {
         return Err(invalid("its size is not supported"));
     }
     let mut doc = Document::new(clip.width, clip.height);
-    let mut palette: Vec<Color> = Vec::new();
-    for &c in clip.colors.iter().filter(|c| c.a != 0) {
-        if !palette.contains(&c) {
-            palette.push(c);
-            if palette.len() > MOST {
-                break;
-            }
-        }
-    }
-    if (1..=MOST).contains(&palette.len()) {
-        doc.palette = palette;
-    }
+    take_palette(&mut doc, &clip.colors);
     let image = doc.image_mut(doc.layers[0].id, doc.frames[0].id);
     for (p, &c) in image.bounds().points().zip(&clip.colors) {
         image.set(p, Pixel::encode(c, ColorMode::Rgba, &[]));
     }
     Ok(doc)
+}
+
+/// Makes the picture's own colours the palette, if there are few enough.
+pub(crate) fn take_palette(doc: &mut Document, colors: &[Color]) {
+    const MOST: usize = 64;
+    let mut palette: Vec<Color> = Vec::new();
+    for &c in colors.iter().filter(|c| c.a != 0) {
+        if !palette.contains(&c) {
+            palette.push(c);
+            if palette.len() > MOST {
+                return;
+            }
+        }
+    }
+    if !palette.is_empty() {
+        doc.palette = palette;
+    }
 }
 
 #[cfg(test)]

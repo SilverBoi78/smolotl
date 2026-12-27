@@ -30,7 +30,7 @@ jobs:
       - run: cargo build --release --locked
       - uses: actions/upload-artifact@v7
         with:
-          name: pixel-art-tool-${{ runner.os }}
+          name: smolotl-${{ runner.os }}
           path: |
-            target/release/pixel-art-tool
-            target/release/pixel-art-tool.exe
+            target/release/smolotl
+            target/release/smolotl.exe

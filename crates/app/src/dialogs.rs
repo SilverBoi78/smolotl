@@ -1,4 +1,5 @@
 use crate::actions::{MOUSE_HELP, SHORTCUTS, key_text};
+use crate::adjust::{CanvasSize, Replace, SheetImport, choice};
 use crate::app::{App, Next};
 use crate::export::Export;
 use eframe::egui::{self, DragValue, Key, RichText};
@@ -10,6 +11,10 @@ pub enum Dialog {
         height: usize,
     },
     Export(Export),
+    Size(CanvasSize),
+    Replace(Replace),
+    Sheet(SheetImport),
+    About,
     /// Frame numbers count from 1.
     Tag {
         index: Option<usize>,
@@ -34,6 +39,9 @@ enum Outcome {
     Proceed(Next),
     Export(Export),
     SaveTag,
+    Run(Command),
+    Replace,
+    Import,
     RemoveTag(usize),
 }
 
@@ -91,6 +99,27 @@ impl App {
                         ui.button("Cancel").clicked().then_some(Outcome::Close)
                     })
                     .inner
+                }
+                Dialog::Size(size) => {
+                    ui.set_min_width(330.0);
+                    size.show(ui, &doc, t);
+                    choice(ui, "Change size", true, t)
+                        .map(|yes| if yes { Outcome::Run(size.command(&doc)) } else { Outcome::Close })
+                }
+                Dialog::Replace(replace) => {
+                    ui.set_min_width(330.0);
+                    replace.show(ui, self, t);
+                    let different = replace.colors[0] != replace.colors[1] && replace.colors[0].a != 0;
+                    choice(ui, "Replace", different, t).map(|yes| if yes { Outcome::Replace } else { Outcome::Close })
+                }
+                Dialog::Sheet(sheet) => {
+                    let possible = sheet.show(ui, t);
+                    choice(ui, "Import", possible, t).map(|yes| if yes { Outcome::Import } else { Outcome::Close })
+                }
+                Dialog::About => {
+                    self.about(ui);
+                    ui.add_space(8.0);
+                    main(ui, "Close").then_some(Outcome::Close)
                 }
                 Dialog::Tag { index, name, from, to, direction } => {
                     ui.heading(if index.is_some() { "Change tag" } else { "New tag" });
@@ -194,6 +223,17 @@ impl App {
             Some(Outcome::Save(next)) => self.save_then(next),
             Some(Outcome::Proceed(next)) => self.proceed(next),
             Some(Outcome::Export(export)) => self.choose_export_file(export),
+            Some(Outcome::Run(command)) => self.edit(command),
+            Some(Outcome::Replace) => {
+                if let Dialog::Replace(replace) = dialog {
+                    self.replace_color(&replace);
+                }
+            }
+            Some(Outcome::Import) => {
+                if let Dialog::Sheet(sheet) = dialog {
+                    self.import_sheet(sheet);
+                }
+            }
             Some(Outcome::RemoveTag(i)) => self.edit(Command::RemoveTag(i)),
             Some(Outcome::SaveTag) => {
                 if let Dialog::Tag { index, name, from, to, direction } = dialog {

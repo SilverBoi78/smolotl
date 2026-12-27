@@ -1,5 +1,6 @@
 use crate::actions::{Action, keys};
-use crate::app::{App, Next};
+use crate::adjust::Replace;
+use crate::app::{App, Ask, Next};
 use crate::canvas::color32;
 use crate::dialogs::Dialog;
 use crate::icons::Icon;
@@ -8,7 +9,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Panel, Popup, PopupCloseBehavior, Rect, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use pixel_core::{BrushShape, Color, Command, MAX_PALETTE, ShapeKind, Tool, Transform};
+use pixel_core::{BrushShape, Color, Command, DEFAULT_PALETTE, MAX_PALETTE, ShapeKind, Tool, Transform};
 
 const TOOLS: [(Tool, Icon, &str); 6] = [
     (Tool::Pencil, Icon::Pencil, "Pencil"),
@@ -45,7 +46,7 @@ impl App {
         Panel::right("colors").resizable(false).exact_size(4.0 * SWATCH + 3.0 * 4.0 + 16.0).frame(bar).show(ui, |ui| {
             let list = Frame::new().fill(t.panel).inner_margin(egui::Margin { top: 8, ..Default::default() });
             // In a low window, colours and layers share the room and both scroll.
-            let height = self.layers_height().min(ui.available_height() * 0.55);
+            let height = self.layers_height().min(ui.available_height() * 0.5);
             Panel::bottom("layers").resizable(false).exact_size(height).frame(list).show(ui, |ui| self.layers(ui));
             self.colors(ui);
         });
@@ -120,7 +121,10 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let menu = self.icon_button(ui, Icon::Menu, "Menu", None, false, true, 32.0);
-            Popup::menu(&menu).show(|ui| self.menu(ui));
+            Popup::menu(&menu).show(|ui| {
+                let room = ui.ctx().content_rect().height() - 60.0;
+                egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| self.menu(ui));
+            });
             ui.strong(&self.name);
             if self.is_unsaved() {
                 ui.colored_label(self.theme().dim, "not saved");
@@ -158,7 +162,11 @@ impl App {
     }
 
     fn menu_item(&mut self, ui: &mut Ui, name: &str, action: Action) {
-        if ui.add(egui::Button::new(name).shortcut_text(keys(action))).clicked() {
+        let button = match keys(action) {
+            k if k.is_empty() => egui::Button::new(name),
+            k => egui::Button::new(name).shortcut_text(k),
+        };
+        if ui.add(button).clicked() {
             self.act(action);
         }
     }
@@ -177,10 +185,20 @@ impl App {
                 }
             });
         }
+        self.menu_item(ui, "Import sprite sheet…", Action::ImportSheet);
         self.menu_item(ui, "Save", Action::Save);
         self.menu_item(ui, "Save as…", Action::SaveAs);
         self.menu_item(ui, "Export…", Action::Export);
         ui.separator();
+        self.menu_item(ui, "Canvas size…", Action::CanvasSize);
+        self.menu_item(ui, "Trim empty edges", Action::Trim);
+        self.menu_item(ui, "Replace colour…", Action::ReplaceColor);
+        ui.separator();
+        let mut repeat = self.repeat;
+        let hint = tip("Shows copies all around, to check that edges join. Drawing wraps around too", Action::Repeat);
+        if ui.checkbox(&mut repeat, "Repeat artwork").on_hover_text(hint).changed() {
+            self.act(Action::Repeat);
+        }
         let (mut grid, mut light) = (self.prefs.grid, !self.prefs.dark);
         if ui.checkbox(&mut grid, "Pixel grid").on_hover_text("Shows when zoomed in").changed() {
             self.act(Action::Grid);
@@ -191,6 +209,9 @@ impl App {
         }
         if ui.button("Keyboard and mouse").clicked() {
             self.dialog = Some(Dialog::Shortcuts);
+        }
+        if ui.button(format!("About {}", crate::APP_NAME)).clicked() {
+            self.dialog = Some(Dialog::About);
         }
         ui.separator();
         self.menu_item(ui, "Quit", Action::Quit);
@@ -245,18 +266,18 @@ impl App {
                         ("Cut", Action::Cut),
                         ("Paste", Action::Paste),
                         ("Clear", Action::Delete),
-                        ("Select nothing", Action::Escape),
+                        ("Deselect", Action::Escape),
                     ] {
                         if ui.button(name).on_hover_text(tip(name, action)).clicked() {
                             self.act(action);
                         }
                     }
-                    for (icon, name, turn) in [
-                        (Icon::FlipHorizontal, "Flip left to right", Transform::FlipHorizontal),
-                        (Icon::FlipVertical, "Flip upside down", Transform::FlipVertical),
-                        (Icon::Rotate, "Turn a quarter", Transform::Rotate),
+                    for (icon, name, action) in [
+                        (Icon::FlipHorizontal, "Flip left to right", Action::Transform(Transform::FlipHorizontal)),
+                        (Icon::FlipVertical, "Flip upside down", Action::Transform(Transform::FlipVertical)),
+                        (Icon::Rotate, "Turn a quarter", Action::Transform(Transform::Rotate)),
+                        (Icon::Crop, "Crop canvas to selection", Action::Crop),
                     ] {
-                        let action = Action::Transform(turn);
                         if self.icon_button(ui, icon, name, Some(action), false, true, 26.0).clicked() {
                             self.act(action);
                         }
@@ -332,7 +353,13 @@ impl App {
         }
         ui.add_space(4.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Palette");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let more = self.icon_button(ui, Icon::More, "Palette menu", None, false, true, 26.0);
+                Popup::menu(&more).show(|ui| self.palette_menu(ui));
+            });
+        });
 
         let mut command = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -344,6 +371,9 @@ impl App {
                             self.editor.settings.color = c;
                         }
                         r.context_menu(|ui| {
+                            if ui.button("Replace in artwork…").clicked() {
+                                self.dialog = Some(Dialog::Replace(Replace::new(self.editor.doc(), c, current)));
+                            }
                             if ui.button("Remove from palette").clicked() {
                                 command = Some(Command::RemoveColor(row * 4 + i));
                             }
@@ -360,7 +390,30 @@ impl App {
         }
     }
 
-    fn swatch(&self, ui: &mut Ui, color: Color, label: &str, selected: bool, size: Vec2) -> egui::Response {
+    fn palette_menu(&mut self, ui: &mut Ui) {
+        if ui
+            .button("Open palette…")
+            .on_hover_text("GIMP, hex, JASC, Paint.NET or PNG, as found on lospec.com")
+            .clicked()
+        {
+            self.ask = Some(Ask::OpenPalette);
+        }
+        if ui.button("Save palette…").clicked() {
+            self.ask = Some(Ask::SavePalette);
+        }
+        ui.separator();
+        let drawn = !self.editor.doc().images.is_empty();
+        if ui.add_enabled(drawn, egui::Button::new("Use this artwork's colours")).clicked() {
+            self.edit(Command::SetPalette(self.editor.doc().used_colors()));
+        }
+        if ui.button("Use the default palette").clicked() {
+            self.edit(Command::SetPalette(DEFAULT_PALETTE.to_vec()));
+        }
+        ui.separator();
+        self.menu_item(ui, "Replace colour…", Action::ReplaceColor);
+    }
+
+    pub fn swatch(&self, ui: &mut Ui, color: Color, label: &str, selected: bool, size: Vec2) -> egui::Response {
         let t = self.theme();
         let (rect, r) = ui.allocate_exact_size(size, Sense::click());
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));

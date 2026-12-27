@@ -133,7 +133,7 @@ pub fn export_sheet(
     let data = Data {
         frames: entries,
         meta: Meta {
-            app: "Pixel Art Tool",
+            app: crate::APP_NAME,
             version: env!("CARGO_PKG_VERSION"),
             image: image_name.to_owned(),
             format: "RGBA8888",
