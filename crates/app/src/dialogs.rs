@@ -1,21 +1,29 @@
 use crate::actions::{MOUSE_HELP, SHORTCUTS, key_text};
-use crate::app::{App, Ask, Next};
+use crate::app::{App, Next};
+use crate::export::Export;
 use eframe::egui::{self, DragValue, Key, RichText};
-use pixel_core::{Document, MAX_SIZE};
-use pixel_io::MAX_EXPORT_SIZE;
+use pixel_core::{Command, Direction, MAX_SIZE};
 
 pub enum Dialog {
-    New { width: usize, height: usize },
-    Export { scale: usize, most: usize },
+    New {
+        width: usize,
+        height: usize,
+    },
+    Export(Export),
+    /// Frame numbers count from 1.
+    Tag {
+        index: Option<usize>,
+        name: String,
+        from: usize,
+        to: usize,
+        direction: Direction,
+    },
     Unsaved(Next),
-    Message { title: String, text: String },
+    Message {
+        title: String,
+        text: String,
+    },
     Shortcuts,
-}
-
-impl Dialog {
-    pub fn export(doc: &Document) -> Self {
-        Dialog::Export { scale: 1, most: (MAX_EXPORT_SIZE / doc.width.max(doc.height)).min(64) }
-    }
 }
 
 /// What a dialog asks the app to do when it closes.
@@ -24,7 +32,9 @@ enum Outcome {
     Request(Next),
     Save(Next),
     Proceed(Next),
-    Ask(Ask),
+    Export(Export),
+    SaveTag,
+    RemoveTag(usize),
 }
 
 impl App {
@@ -32,7 +42,7 @@ impl App {
         let Some(mut dialog) = self.dialog.take() else { return };
         let t = self.theme();
         let name = self.name.clone();
-        let (w, h) = (self.editor.doc().width, self.editor.doc().height);
+        let doc = self.editor.doc().clone();
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20.0);
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).show(ctx, |ui| {
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
@@ -70,23 +80,50 @@ impl App {
                     })
                     .inner
                 }
-                Dialog::Export { scale, most } => {
-                    ui.heading("Export as PNG");
-                    ui.horizontal(|ui| {
-                        for s in [1, 2, 4, 8, 16].into_iter().filter(|s| s <= most) {
-                            if ui.selectable_label(*scale == s, format!("{s}×")).clicked() {
-                                *scale = s;
-                            }
-                        }
-                        let label = ui.label("Scale");
-                        ui.add(DragValue::new(scale).range(1..=*most).suffix("×")).labelled_by(label.id);
-                    });
-                    ui.colored_label(t.dim, format!("The image will be {} × {} pixels.", w * *scale, h * *scale));
-                    ui.colored_label(t.dim, "Use 1× for games. Larger sizes are for sharing.");
+                Dialog::Export(export) => {
+                    ui.set_min_width(360.0);
+                    let possible = export.show(ui, &doc, t);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if main(ui, "Choose file…") {
-                            return Some(Outcome::Ask(Ask::Export { scale: *scale }));
+                        if ui.add_enabled_ui(possible, |ui| main(ui, "Choose file…")).inner && possible {
+                            return Some(Outcome::Export(export.clone()));
+                        }
+                        ui.button("Cancel").clicked().then_some(Outcome::Close)
+                    })
+                    .inner
+                }
+                Dialog::Tag { index, name, from, to, direction } => {
+                    ui.heading(if index.is_some() { "Change tag" } else { "New tag" });
+                    let frames = doc.frames.len();
+                    ui.horizontal(|ui| {
+                        let label = ui.label("Name");
+                        let field = ui.add(egui::TextEdit::singleline(name).hint_text("walk").desired_width(180.0));
+                        if ui.memory(|m| m.focused().is_none()) && !enter {
+                            field.request_focus();
+                        }
+                        field.labelled_by(label.id);
+                    });
+                    ui.horizontal(|ui| {
+                        let label = ui.label("From frame");
+                        ui.add(DragValue::new(from).range(1..=frames)).labelled_by(label.id);
+                        let label = ui.label("to");
+                        ui.add(DragValue::new(to).range(1..=frames)).labelled_by(label.id);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Plays");
+                        ui.selectable_value(direction, Direction::Forward, "Forward");
+                        ui.selectable_value(direction, Direction::Reverse, "Backward");
+                        ui.selectable_value(direction, Direction::PingPong, "Back and forth");
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if main(ui, if index.is_some() { "Save tag" } else { "Create tag" }) {
+                            return Some(Outcome::SaveTag);
+                        }
+                        if let Some(i) = *index
+                            && ui.button("Delete tag").clicked()
+                        {
+                            return Some(Outcome::RemoveTag(i));
                         }
                         ui.button("Cancel").clicked().then_some(Outcome::Close)
                     })
@@ -116,27 +153,33 @@ impl App {
                 }
                 Dialog::Shortcuts => {
                     ui.heading("Keyboard and mouse");
-                    ui.horizontal_top(|ui| {
-                        let named: Vec<_> =
-                            SHORTCUTS.iter().filter(|s| !s.1.is_empty()).map(|s| (s.1, key_text(s.2, s.3))).collect();
-                        for (i, part) in named.chunks(named.len().div_ceil(2)).enumerate() {
-                            egui::Grid::new(i).spacing([16.0, 4.0]).show(ui, |ui| {
-                                for (what, keys) in part {
-                                    ui.colored_label(t.accent, keys);
-                                    ui.label(*what);
-                                    ui.end_row();
-                                }
-                            });
-                            ui.add_space(16.0);
-                        }
-                    });
-                    ui.separator();
-                    egui::Grid::new("mouse").spacing([16.0, 4.0]).show(ui, |ui| {
-                        for (what, how) in MOUSE_HELP {
-                            ui.colored_label(t.accent, *how);
-                            ui.label(*what);
-                            ui.end_row();
-                        }
+                    let room = ui.ctx().content_rect().height() - 140.0;
+                    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let named: Vec<_> = SHORTCUTS
+                                .iter()
+                                .filter(|s| !s.1.is_empty())
+                                .map(|s| (s.1, key_text(s.2, s.3)))
+                                .collect();
+                            for (i, part) in named.chunks(named.len().div_ceil(2)).enumerate() {
+                                egui::Grid::new(i).min_row_height(0.0).spacing([16.0, 5.0]).show(ui, |ui| {
+                                    for (what, keys) in part {
+                                        ui.colored_label(t.accent, keys);
+                                        ui.label(*what);
+                                        ui.end_row();
+                                    }
+                                });
+                                ui.add_space(16.0);
+                            }
+                        });
+                        ui.separator();
+                        egui::Grid::new("mouse").min_row_height(0.0).spacing([16.0, 5.0]).show(ui, |ui| {
+                            for (what, how) in MOUSE_HELP {
+                                ui.colored_label(t.accent, *how);
+                                ui.label(*what);
+                                ui.end_row();
+                            }
+                        });
                     });
                     ui.add_space(8.0);
                     main(ui, "Close").then_some(Outcome::Close)
@@ -150,7 +193,13 @@ impl App {
             Some(Outcome::Request(next)) => self.request(next),
             Some(Outcome::Save(next)) => self.save_then(next),
             Some(Outcome::Proceed(next)) => self.proceed(next),
-            Some(Outcome::Ask(ask)) => self.ask = Some(ask),
+            Some(Outcome::Export(export)) => self.choose_export_file(export),
+            Some(Outcome::RemoveTag(i)) => self.edit(Command::RemoveTag(i)),
+            Some(Outcome::SaveTag) => {
+                if let Dialog::Tag { index, name, from, to, direction } = dialog {
+                    self.save_tag(index, &name, from, to, direction);
+                }
+            }
         }
     }
 }

@@ -4,6 +4,7 @@
 //! `press`, `drag` and `release`, everything else through [`Command`]. The
 //! mouse, shortcuts, tests and any later input device share that one path.
 
+mod animation;
 mod color;
 mod composite;
 mod document;
@@ -12,9 +13,10 @@ mod geometry;
 mod image;
 mod raster;
 
+pub use animation::{Direction, Tag};
 pub use color::{Color, ColorMode, DEFAULT_PALETTE, MAX_PALETTE, Pixel};
 pub use composite::{Compositor, flatten, flatten_pixel};
 pub use document::{Document, Frame, FrameId, ImageId, Layer, LayerId, MAX_SIZE};
-pub use editor::{BrushShape, Clip, Command, Editor, MAX_BRUSH, Settings, ShapeKind, Tool};
+pub use editor::{BrushShape, Clip, Command, Editor, MAX_BRUSH, Settings, ShapeKind, Tool, Transform};
 pub use geometry::{Point, Rect};
 pub use image::{Image, TILE};

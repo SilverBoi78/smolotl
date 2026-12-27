@@ -2,7 +2,7 @@
 //! tooltips and the help window all read it.
 
 use eframe::egui::{InputState, Key, KeyboardShortcut, Modifiers};
-use pixel_core::Tool;
+use pixel_core::{Tool, Transform};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -18,6 +18,12 @@ pub enum Action {
     Escape,
     Delete,
     Nudge(i32, i32),
+    Transform(Transform),
+    Play,
+    PreviousFrame,
+    NextFrame,
+    AddFrame,
+    Onion,
     New,
     Open,
     Save,
@@ -67,6 +73,14 @@ pub const SHORTCUTS: &[(Action, &str, Modifiers, Key)] = &[
     (Action::Nudge(1, 0), "", NONE, Key::ArrowRight),
     (Action::Nudge(0, -1), "", NONE, Key::ArrowUp),
     (Action::Nudge(0, 1), "", NONE, Key::ArrowDown),
+    (Action::Transform(Transform::FlipHorizontal), "Flip left to right", NONE, Key::H),
+    (Action::Transform(Transform::FlipVertical), "Flip upside down", NONE, Key::V),
+    (Action::Transform(Transform::Rotate), "Turn a quarter", NONE, Key::R),
+    (Action::Play, "Play or stop", NONE, Key::Enter),
+    (Action::PreviousFrame, "Previous frame", NONE, Key::Comma),
+    (Action::NextFrame, "Next frame", NONE, Key::Period),
+    (Action::AddFrame, "Add frame", NONE, Key::N),
+    (Action::Onion, "Onion skin", NONE, Key::O),
     (Action::New, "New", CTRL, Key::N),
     (Action::Open, "Open", CTRL, Key::O),
     (Action::SaveAs, "Save as", CTRL_SHIFT, Key::S),
@@ -103,8 +117,16 @@ pub fn keys(action: Action) -> String {
 
 pub fn key_text(mods: Modifiers, key: Key) -> String {
     let text = KeyboardShortcut::new(mods, key).format(&eframe::egui::ModifierNames::NAMES, false);
-    let names =
-        [("OpenBracket", "["), ("CloseBracket", "]"), ("Plus", "+"), ("Minus", "−"), ("Quote", "'"), ("Escape", "Esc")];
+    let names = [
+        ("OpenBracket", "["),
+        ("CloseBracket", "]"),
+        ("Plus", "+"),
+        ("Comma", ","),
+        ("Period", "."),
+        ("Minus", "−"),
+        ("Quote", "'"),
+        ("Escape", "Esc"),
+    ];
     names.iter().fold(text, |t, (long, short)| t.replace(long, short))
 }
 

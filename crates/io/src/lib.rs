@@ -1,9 +1,11 @@
 //! Reads and writes files. Every loader treats its input as untrusted.
 
+mod animation_file;
 mod atomic;
 mod image_file;
 mod project;
 
+pub use animation_file::{SpriteSheet, export_gif, export_sheet};
 pub use atomic::write_atomically;
 pub use image_file::{MAX_EXPORT_SIZE, decode_png, document_from_clip, encode_png, export_png};
 pub use project::{read_project, write_project};

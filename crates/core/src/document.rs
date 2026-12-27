@@ -1,3 +1,4 @@
+use crate::animation::Tag;
 use crate::color::{Color, ColorMode, DEFAULT_PALETTE};
 use crate::geometry::{Point, Rect};
 use crate::image::Image;
@@ -43,6 +44,7 @@ pub struct Document {
     pub layers: Vec<Layer>,
     /// In playing order. Never empty.
     pub frames: Vec<Frame>,
+    pub tags: Vec<Tag>,
     pub cels: BTreeMap<(LayerId, FrameId), ImageId>,
     pub images: BTreeMap<ImageId, Arc<Image>>,
 }
@@ -57,6 +59,7 @@ impl Document {
             palette: DEFAULT_PALETTE.to_vec(),
             layers: vec![Layer { id: LayerId(1), name: "Layer 1".into(), visible: true, opacity: 255 }],
             frames: vec![Frame { id: FrameId(1), duration_ms: 100 }],
+            tags: vec![],
             cels: BTreeMap::new(),
             images: BTreeMap::new(),
         }
@@ -74,9 +77,30 @@ impl Document {
         self.images.get(self.cels.get(&(layer, frame))?)
     }
 
+    fn next_image(&self) -> ImageId {
+        ImageId(self.images.last_key_value().map_or(1, |(id, _)| id.0 + 1))
+    }
+
+    /// Gives `to` its own copy of the artwork in `from`.
+    pub(crate) fn copy_cel(&mut self, from: (LayerId, FrameId), to: (LayerId, FrameId)) {
+        if let Some(image) = self.image(from.0, from.1).cloned() {
+            let id = self.next_image();
+            self.images.insert(id, image);
+            self.cels.insert(to, id);
+        }
+    }
+
+    /// Drops cels of removed layers and frames, then images nothing shows.
+    pub(crate) fn tidy(&mut self) {
+        let (layers, frames) = (&self.layers, &self.frames);
+        self.cels.retain(|(l, f), _| layers.iter().any(|x| x.id == *l) && frames.iter().any(|x| x.id == *f));
+        let used: std::collections::BTreeSet<_> = self.cels.values().copied().collect();
+        self.images.retain(|id, _| used.contains(id));
+    }
+
     /// The image in a cel, for editing. Creates an empty one if needed.
     pub fn image_mut(&mut self, layer: LayerId, frame: FrameId) -> &mut Image {
-        let next = ImageId(self.images.last_key_value().map_or(1, |(id, _)| id.0 + 1));
+        let next = self.next_image();
         let id = *self.cels.entry((layer, frame)).or_insert(next);
         let (w, h) = (self.width, self.height);
         Arc::make_mut(self.images.entry(id).or_insert_with(|| Arc::new(Image::new(w, h))))

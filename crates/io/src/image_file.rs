@@ -39,20 +39,24 @@ pub fn decode_png(bytes: &[u8]) -> Result<Clip> {
 
 /// The visible picture, each pixel enlarged to `scale` × `scale`.
 pub fn export_png(doc: &Document, frame: FrameId, scale: usize) -> Result<Vec<u8>> {
-    let (w, h) = (doc.width * scale, doc.height * scale);
+    let (w, h) = (doc.width.saturating_mul(scale), doc.height.saturating_mul(scale));
     if scale == 0 || w > MAX_EXPORT_SIZE || h > MAX_EXPORT_SIZE {
         return Err(invalid(format!("an export can be at most {MAX_EXPORT_SIZE} pixels wide or high")));
     }
-    let small = flatten(doc, frame);
-    let mut colors = Vec::with_capacity(w * h);
-    for row in small.chunks(doc.width) {
+    encode_png(w, h, &enlarge(&flatten(doc, frame), doc.width, scale))
+}
+
+/// Turns each pixel into a block of `scale` × `scale`.
+pub(crate) fn enlarge(small: &[Color], width: usize, scale: usize) -> Vec<Color> {
+    let mut colors = Vec::with_capacity(small.len() * scale * scale);
+    for row in small.chunks(width) {
         let start = colors.len();
         colors.extend(row.iter().flat_map(|&c| std::iter::repeat_n(c, scale)));
         for _ in 1..scale {
-            colors.extend_from_within(start..start + w);
+            colors.extend_from_within(start..start + width * scale);
         }
     }
-    encode_png(w, h, &colors)
+    colors
 }
 
 /// A new document holding a picture. Its palette comes from the picture if

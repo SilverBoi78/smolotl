@@ -1,13 +1,16 @@
 use crate::actions::{self, Action};
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, Refused, View};
 use crate::clipboard::Clipboard;
 use crate::dialogs::Dialog;
+use crate::export::Export;
 use crate::icons::Icons;
+use crate::playback::Playback;
 use crate::recovery::Recovery;
 use crate::settings::{Folders, Preferences};
 use crate::theme::{self, Theme};
+use crate::thumbs::Thumbs;
 use eframe::egui;
-use pixel_core::{Command, Document, Editor, MAX_BRUSH, Tool};
+use pixel_core::{Command, Document, Editor, FrameId, LayerId, MAX_BRUSH, Tool};
 use pixel_io::EXTENSION;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -33,7 +36,7 @@ pub enum Next {
 pub enum Ask {
     Open,
     Save,
-    Export { scale: usize },
+    Export(Export),
 }
 
 /// The question and the chosen file, if any.
@@ -44,6 +47,17 @@ pub struct App {
     pub tool: Tool,
     pub canvas: Canvas,
     pub icons: Icons,
+    pub thumbs: Thumbs,
+    pub playback: Option<Playback>,
+    /// Frame the preview shows now.
+    pub playing: Option<FrameId>,
+    /// Frame the timeline last scrolled to.
+    pub scrolled_to: Option<FrameId>,
+    /// Layer whose name is being edited, and the text so far.
+    pub renaming: Option<(LayerId, String)>,
+    pub rename_focused: bool,
+    /// Choices of the last export.
+    pub export: Export,
     pub prefs: Preferences,
     pub dialog: Option<Dialog>,
     pub recovery: Recovery,
@@ -65,6 +79,8 @@ pub struct App {
     asking: bool,
     title: String,
     pub quitting: bool,
+    /// Time of the current frame, in seconds.
+    now: f64,
 }
 
 impl App {
@@ -76,6 +92,13 @@ impl App {
             tool: Tool::Pencil,
             canvas: Canvas::new(ctx),
             icons: Icons::load(ctx),
+            thumbs: Thumbs::default(),
+            playback: None,
+            playing: None,
+            scrolled_to: None,
+            renaming: None,
+            rename_focused: false,
+            export: Export::default(),
             prefs,
             dialog: None,
             recovery: Recovery::start(&folders.data.join("recovery")),
@@ -92,6 +115,7 @@ impl App {
             asking: false,
             title: String::new(),
             quitting: false,
+            now: 0.0,
         };
         if let Some(file) = file {
             app.open(&file);
@@ -119,14 +143,32 @@ impl App {
         self.notice = Some((text.into(), Instant::now()));
     }
 
-    fn fail(&mut self, title: &str, text: impl ToString) {
+    pub fn fail(&mut self, title: &str, text: impl ToString) {
         self.dialog = Some(Dialog::Message { title: title.into(), text: text.to_string() });
     }
 
     // ---- doing things ----
 
     pub fn act(&mut self, action: Action) {
+        // Only looking around leaves the preview running.
+        let looking = matches!(action, Action::ZoomIn | Action::ZoomOut | Action::Fit | Action::Grid);
+        let was_playing = !looking && self.playback.take().is_some();
         match action {
+            Action::Escape if was_playing => {}
+            Action::Play if was_playing || self.editor.doc().frames.len() == 1 => {}
+            Action::Play => {
+                self.editor.release();
+                self.playback = Some(Playback::start(self.editor.doc(), self.editor.frame(), self.now));
+            }
+            Action::PreviousFrame | Action::NextFrame => {
+                let frames = &self.editor.doc().frames;
+                let step = if action == Action::NextFrame { 1 } else { frames.len() - 1 };
+                let next = frames[(self.editor.frame_index() + step) % frames.len()].id;
+                self.editor.go_to_frame(next);
+            }
+            Action::AddFrame => self.editor.run(Command::AddFrame { copy: true }),
+            Action::Onion => self.change_prefs(|p| p.onion = !p.onion),
+            Action::Transform(t) => self.editor.run(Command::Transform(t)),
             Action::Tool(tool) => self.tool = tool,
             Action::Smaller => self.editor.settings.size = (self.editor.settings.size - 1).max(1),
             Action::Bigger => self.editor.settings.size = (self.editor.settings.size + 1).min(MAX_BRUSH),
@@ -158,7 +200,7 @@ impl App {
             Action::Open => self.request(Next::ChooseFile),
             Action::Save => self.save(),
             Action::SaveAs => self.ask = Some(Ask::Save),
-            Action::Export => self.dialog = Some(Dialog::export(self.editor.doc())),
+            Action::Export => self.dialog = Some(Dialog::Export(self.export.suited_to(self.editor.doc()))),
             Action::ZoomIn => self.canvas.zoom_step(true, egui::Vec2::ZERO),
             Action::ZoomOut => self.canvas.zoom_step(false, egui::Vec2::ZERO),
             Action::Fit => self.canvas.fit(),
@@ -190,6 +232,8 @@ impl App {
 
     fn replace(&mut self, doc: Document, path: Option<PathBuf>, name: String) {
         self.recovery.clear();
+        self.thumbs.clear();
+        (self.playback, self.renaming, self.scrolled_to) = (None, None, None);
         let settings = self.editor.settings.clone();
         self.editor = Editor::new(doc);
         // Tools stay as they were, but the colour comes from the new palette.
@@ -261,25 +305,16 @@ impl App {
         }
     }
 
-    fn export_to(&mut self, path: &Path, scale: usize) {
-        let result = pixel_io::export_png(self.editor.doc(), self.editor.frame, scale)
-            .and_then(|png| Ok(pixel_io::write_atomically(path, &png)?));
-        match result {
-            Ok(()) => self.say(format!("Exported {}", file_name(path))),
-            Err(e) => self.fail(&format!("Could not export {}", file_name(path)), e),
-        }
-    }
-
     /// The file window was closed, with or without a choice.
     pub fn answer(&mut self, ask: Ask, choice: Option<PathBuf>) {
         let Some(path) = choice else {
             self.after_save = None;
             return;
         };
-        let extension = match ask {
+        let extension = match &ask {
             Ask::Open => return self.open(&path),
             Ask::Save => EXTENSION,
-            Ask::Export { .. } => "png",
+            Ask::Export(export) => export.extension(),
         };
         let mut full = path.clone();
         if !has_extension(&path, extension) {
@@ -294,7 +329,7 @@ impl App {
             }
         }
         match ask {
-            Ask::Export { scale } => self.export_to(&full, scale),
+            Ask::Export(export) => self.export_to(&full, &export),
             _ => self.save_to(&full),
         }
     }
@@ -305,12 +340,14 @@ impl App {
         if let Some(folder) = self.path.as_ref().or(self.prefs.recent.first()).and_then(|p| p.parent()) {
             window = window.set_directory(folder);
         }
-        window = match ask {
+        window = match &ask {
             Ask::Open => window.add_filter("Artwork", &[EXTENSION, "png"]),
             Ask::Save => {
                 window.add_filter("Pixel art project", &[EXTENSION]).set_file_name(format!("{}.{EXTENSION}", self.name))
             }
-            Ask::Export { .. } => window.add_filter("PNG image", &["png"]).set_file_name(format!("{}.png", self.name)),
+            Ask::Export(e) => {
+                window.add_filter("Image", &[e.extension()]).set_file_name(format!("{}.{}", self.name, e.extension()))
+            }
         };
         self.asking = true;
         let (tx, ctx) = (self.answers.0.clone(), ctx.clone());
@@ -325,7 +362,9 @@ impl App {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         // An open menu uses Escape and the arrow keys itself.
-        if self.dialog.is_some() || ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+        // So does a name being typed, which has already lost focus when Escape gets here.
+        if self.dialog.is_some() || self.renaming.is_some() || ctx.text_edit_focused() || egui::Popup::is_any_open(ctx)
+        {
             return;
         }
         for action in ctx.input_mut(actions::take_pressed) {
@@ -333,6 +372,22 @@ impl App {
             if !self.editor.is_drawing() || action == Action::Escape {
                 self.act(action);
             }
+        }
+    }
+
+    /// What the canvas should show.
+    pub fn show_canvas(&mut self, ui: &mut egui::Ui) {
+        let view = View {
+            tool: self.tool,
+            grid: self.prefs.grid,
+            onion: self.prefs.onion,
+            playing: self.playing,
+            theme: self.theme(),
+        };
+        match self.canvas.show(ui, &mut self.editor, &view) {
+            Some(Refused::Playing) => self.playback = None,
+            Some(Refused::HiddenLayer) => self.say("This layer is hidden. Click its eye to show it."),
+            None => {}
         }
     }
 
@@ -378,8 +433,14 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.request(Next::Quit);
         }
+        self.now = ctx.input(|i| i.time);
         self.housekeeping(&ctx);
         self.keyboard(&ctx);
+        self.playing = self.playback.as_mut().map(|p| {
+            let (frame, wait) = p.advance(self.editor.doc(), self.now);
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
+            frame
+        });
         self.panels(ui);
         self.show_dialog(&ctx);
         if let Some(ask) = self.ask.take_if(|_| !self.asking && !cfg!(test)) {

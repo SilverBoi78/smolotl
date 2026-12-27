@@ -74,10 +74,6 @@ impl Image {
         }
     }
 
-    pub(crate) fn tile_count(&self) -> usize {
-        self.tiles.len()
-    }
-
     pub(crate) fn tile(&self, index: usize) -> Option<&Arc<Tile>> {
         self.tiles[index].as_ref()
     }

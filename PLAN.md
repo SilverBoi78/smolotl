@@ -109,7 +109,7 @@ crates/
 
 ### Decisions that are expensive to change later
 
-- **Document:** a grid of layers × frames. Each cell ("cel") holds an image, and cels can be linked so several frames share one image. Frames have their own durations. Tags that name ranges such as `walk`, and cel positions, come with Milestone 2.
+- **Document:** a grid of layers × frames. Each cell ("cel") holds an image, and cels can be linked so several frames share one image. Frames have their own durations. Tags name ranges such as `walk`.
 - **Colour:** RGBA and indexed (palette-based) sprites are both in the core from the start, even though the indexed UI comes later. Adding indexed colour afterwards would touch every tool.
 - **Undo:** images are stored in 64×64 tiles shared between versions. A stroke copies only the tiles it changes, so an undo step is just the previous document. Every operation is undoable by default.
 - **All edits are commands.** Mouse, pen, shortcuts, the tablet and tests all go through the same path.
@@ -141,7 +141,10 @@ Canvas, zoom and pan; the six tools with pixel-perfect lines; palette; undo/redo
 
 **Done when:** a new user draws and exports a 32×32 sprite without help.
 
-### 2. Animate → first public release (0.1)
+### 2. Animate → first public release (0.1) (in progress)
+
+Built: everything below. An exported sprite sheet plays correctly in Godot 4.8 through a small script that reads its JSON (checked 2026-12-27). Still to do: the same in Bevy, use it by hand on Linux and Windows, and choose a name before the release.
+
 Layers with opacity and visibility; timeline, onion skin, playback, tags, linked cels, per-frame timing; selection move, flip and rotate; GIF export; sprite sheet with Aseprite-style JSON so existing engine importers can work.
 
 **Done when:** a walk cycle made here plays in Godot and Bevy.

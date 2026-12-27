@@ -4,7 +4,8 @@
 use crate::image_file::{decode_png, encode_png};
 use crate::{Error, Result, invalid};
 use pixel_core::{
-    Color, ColorMode, Document, Frame, FrameId, Image, ImageId, Layer, LayerId, MAX_PALETTE, MAX_SIZE, Pixel,
+    Color, ColorMode, Direction, Document, Frame, FrameId, Image, ImageId, Layer, LayerId, MAX_PALETTE, MAX_SIZE,
+    Pixel, Tag,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +35,8 @@ struct Manifest {
     palette: Vec<String>,
     layers: Vec<LayerEntry>,
     frames: Vec<FrameEntry>,
+    #[serde(default)]
+    tags: Vec<TagEntry>,
     cels: Vec<CelEntry>,
 }
 
@@ -56,6 +59,22 @@ struct LayerEntry {
 struct FrameEntry {
     id: u32,
     duration_ms: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TagEntry {
+    name: String,
+    from: u32,
+    to: u32,
+    direction: Way,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Way {
+    Forward,
+    Reverse,
+    PingPong,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +102,7 @@ pub fn write_project(doc: &Document, out: impl Write + Seek) -> Result<()> {
             .map(|l| LayerEntry { id: l.id.0, name: l.name.clone(), visible: l.visible, opacity: l.opacity })
             .collect(),
         frames: doc.frames.iter().map(|f| FrameEntry { id: f.id.0, duration_ms: f.duration_ms }).collect(),
+        tags: doc.tags.iter().map(tag_entry).collect(),
         cels: doc.cels.iter().map(|(&(l, f), i)| CelEntry { layer: l.0, frame: f.0, image: i.0 }).collect(),
     };
     let mut zip = zip::ZipWriter::new(out);
@@ -137,6 +157,19 @@ pub fn read_project(input: impl Read + Seek) -> Result<Document> {
         return Err(invalid("it has two layers or frames with the same number"));
     }
 
+    for t in m.tags {
+        let direction = match t.direction {
+            Way::Forward => Direction::Forward,
+            Way::Reverse => Direction::Reverse,
+            Way::PingPong => Direction::PingPong,
+        };
+        let (from, to) = (FrameId(t.from), FrameId(t.to));
+        if !frames.contains(&from) || !frames.contains(&to) {
+            return Err(invalid("it has a tag for a missing frame"));
+        }
+        doc.tags.push(Tag { name: t.name, from, to, direction });
+    }
+
     let mut images = BTreeMap::new();
     for cel in m.cels {
         let place = (LayerId(cel.layer), FrameId(cel.frame));
@@ -152,6 +185,15 @@ pub fn read_project(input: impl Read + Seek) -> Result<Document> {
     }
     doc.images = images;
     Ok(doc)
+}
+
+fn tag_entry(t: &Tag) -> TagEntry {
+    let direction = match t.direction {
+        Direction::Forward => Way::Forward,
+        Direction::Reverse => Way::Reverse,
+        Direction::PingPong => Way::PingPong,
+    };
+    TagEntry { name: t.name.clone(), from: t.from.0, to: t.to.0, direction }
 }
 
 fn image_name(id: u32) -> String {
@@ -234,6 +276,7 @@ mod tests {
         doc.palette = vec![Color::rgb(1, 2, 3), Color::rgba(200, 100, 50, 128)];
         doc.layers.push(Layer { id: LayerId(7), name: "Ünï \"quoted\"".into(), visible: false, opacity: 40 });
         doc.frames.push(Frame { id: FrameId(5), duration_ms: 250 });
+        doc.tags.push(Tag { name: "walk".into(), from: FrameId(1), to: FrameId(5), direction: Direction::PingPong });
         for (l, f, x, c) in [(1, 1, 0, 0), (1, 1, 69, 1), (7, 5, 30, 1)] {
             let pixel = Pixel::encode(doc.palette[c], doc.mode, &doc.palette);
             doc.image_mut(LayerId(l), FrameId(f)).set(pixel_core::Point { x, y: 2 }, pixel);
@@ -277,7 +320,8 @@ mod tests {
     #[test]
     fn bad_manifests_are_refused() {
         assert!(read_project(Cursor::new(with_manifest(|_| ()))).is_ok(), "re-zipped files open");
-        let cases: [fn(&mut serde_json::Value); 9] = [
+        let cases: [fn(&mut serde_json::Value); 10] = [
+            |m| m["tags"][0]["to"] = 99.into(),
             |m| m["format"] = "other".into(),
             |m| m["width"] = 0.into(),
             |m| m["width"] = 5.into(),
@@ -293,6 +337,14 @@ mod tests {
         }
         let newer = with_manifest(|m| *m = serde_json::json!({ "format": FORMAT, "version": 2, "surprise": true }));
         assert!(matches!(read_project(Cursor::new(newer)), Err(Error::TooNew(2))));
+    }
+
+    #[test]
+    fn projects_from_before_tags_still_open() {
+        let old = with_manifest(|m| {
+            m.as_object_mut().unwrap().remove("tags");
+        });
+        assert!(read_project(Cursor::new(old)).unwrap().tags.is_empty());
     }
 
     /// Damaged files must give an error or a document, never a crash.

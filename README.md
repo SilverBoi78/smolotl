@@ -2,7 +2,7 @@
 
 *Working title.* A calm, open-source pixel-art editor for Linux and Windows, written in Rust. For sprites, animations and other game graphics.
 
-**Early days.** You can draw, save and export single pictures. Layers and animation are next; see [the plan](PLAN.md).
+**Early days.** You can draw and animate sprites, and export them for a game. See [the plan](PLAN.md) for what comes next.
 
 ## Run it
 
@@ -17,10 +17,13 @@ You can also give it a project or PNG to open: `cargo run --release -- picture.p
 ## What works
 
 - Pencil with pixel-perfect lines, eraser, fill, lines, rectangles, ellipses, selection and colour picker
+- Layers with opacity, and selections that move, flip and turn
+- Animation: frames with their own timing, onion skin, playback, named tags, and drawings shared between frames
 - Undo for everything that changes the artwork
 - Copy and paste, also with other programs
 - Editable palette
-- Projects, PNG import, and PNG export at 1× or enlarged
+- Projects and PNG import
+- Export as PNG, animated GIF, or sprite sheet with Aseprite-style JSON, at 1× or enlarged
 - Automatic backups of unsaved work, offered again after a crash
 - Dark and light themes
 
@@ -35,7 +38,7 @@ A `.pixelart` file is a zip with a readable `manifest.json` and ordinary PNGs. I
 | Folder | What it does |
 |---|---|
 | `crates/core` | Artwork, tools and undo. Knows nothing about windows or files. |
-| `crates/io` | Reads and writes projects and PNGs. |
+| `crates/io` | Reads and writes projects, PNGs, GIFs and sprite sheets. |
 | `crates/app` | The program you see. |
 | `prototypes` | Experiments that are not part of the program. |
 

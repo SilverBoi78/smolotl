@@ -8,7 +8,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Panel, Popup, PopupCloseBehavior, Rect, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use pixel_core::{BrushShape, Color, Command, MAX_PALETTE, ShapeKind, Tool};
+use pixel_core::{BrushShape, Color, Command, MAX_PALETTE, ShapeKind, Tool, Transform};
 
 const TOOLS: [(Tool, Icon, &str); 6] = [
     (Tool::Pencil, Icon::Pencil, "Pencil"),
@@ -23,7 +23,7 @@ const BUTTON: f32 = 40.0;
 const SWATCH: f32 = 36.0;
 
 /// `Save (Ctrl+S)`
-fn tip(name: &str, action: Action) -> String {
+pub fn tip(name: &str, action: Action) -> String {
     match keys(action) {
         k if k.is_empty() => name.to_owned(),
         k => format!("{name} ({k})"),
@@ -38,12 +38,17 @@ impl App {
             .resizable(false)
             .frame(Frame::new().fill(t.panel).inner_margin(6.0))
             .show(ui, |ui| self.top_bar(ui));
+        // The bottom strip runs under everything, so long animations have room.
+        let height = self.timeline_height();
+        Panel::bottom("timeline").resizable(false).exact_size(height).frame(bar).show(ui, |ui| self.timeline(ui));
         Panel::left("tools").resizable(false).exact_size(BUTTON + 16.0).frame(bar).show(ui, |ui| self.toolbar(ui));
-        Panel::right("colors")
-            .resizable(false)
-            .exact_size(4.0 * SWATCH + 3.0 * 4.0 + 16.0)
-            .frame(bar)
-            .show(ui, |ui| self.colors(ui));
+        Panel::right("colors").resizable(false).exact_size(4.0 * SWATCH + 3.0 * 4.0 + 16.0).frame(bar).show(ui, |ui| {
+            let list = Frame::new().fill(t.panel).inner_margin(egui::Margin { top: 8, ..Default::default() });
+            // In a low window, colours and layers share the room and both scroll.
+            let height = self.layers_height().min(ui.available_height() * 0.55);
+            Panel::bottom("layers").resizable(false).exact_size(height).frame(list).show(ui, |ui| self.layers(ui));
+            self.colors(ui);
+        });
         if !self.recovery.found.is_empty() {
             Panel::top("recovery").resizable(false).frame(bar).show(ui, |ui| self.recovery_bar(ui));
         }
@@ -52,13 +57,13 @@ impl App {
         });
         egui::CentralPanel::default().frame(Frame::new().fill(t.back)).show(ui, |ui| {
             let area = ui.max_rect();
-            self.canvas.show(ui, &mut self.editor, self.tool, self.prefs.grid, t);
+            self.show_canvas(ui);
             self.status(ui, area);
         });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn icon_button(
+    pub fn icon_button(
         &self,
         ui: &mut Ui,
         icon: Icon,
@@ -87,11 +92,6 @@ impl App {
         if selected || r.has_focus() {
             ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
         }
-        // The largest whole multiple of 16 screen pixels that fits.
-        let ppp = ui.ctx().pixels_per_point();
-        let side = 16.0 * ((size - 8.0) * ppp / 16.0).floor().max(1.0) / ppp;
-        let snap = |v: f32| (v * ppp).round() / ppp;
-        let min = rect.center() - Vec2::splat(side / 2.0);
         let tint = if selected {
             t.accent
         } else if enabled {
@@ -99,13 +99,22 @@ impl App {
         } else {
             t.hover
         };
+        self.icon(ui, rect.center(), icon, size - 8.0, tint);
+        r.on_hover_text(action.map_or(label.to_owned(), |a| tip(label, a)))
+    }
+
+    /// Draws an icon at the largest whole multiple of its 16 pixels that fits.
+    pub fn icon(&self, ui: &Ui, center: egui::Pos2, icon: Icon, room: f32, tint: Color32) {
+        let ppp = ui.ctx().pixels_per_point();
+        let side = 16.0 * (room * ppp / 16.0).floor().max(1.0) / ppp;
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let min = center - Vec2::splat(side / 2.0);
         ui.painter().image(
             self.icons.get(icon),
             Rect::from_min_size(pos2(snap(min.x), snap(min.y)), Vec2::splat(side)),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             tint,
         );
-        r.on_hover_text(action.map_or(label.to_owned(), |a| tip(label, a)))
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -117,7 +126,11 @@ impl App {
                 ui.colored_label(self.theme().dim, "not saved");
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Export").on_hover_text(tip("Export as PNG", Action::Export)).clicked() {
+                if ui
+                    .button("Export")
+                    .on_hover_text(tip("Export pictures, sprite sheets and GIFs", Action::Export))
+                    .clicked()
+                {
                     self.act(Action::Export);
                 }
                 let zoom = ui.button(self.canvas.zoom_text()).on_hover_text("Zoom");
@@ -166,7 +179,7 @@ impl App {
         }
         self.menu_item(ui, "Save", Action::Save);
         self.menu_item(ui, "Save as…", Action::SaveAs);
-        self.menu_item(ui, "Export as PNG…", Action::Export);
+        self.menu_item(ui, "Export…", Action::Export);
         ui.separator();
         let (mut grid, mut light) = (self.prefs.grid, !self.prefs.dark);
         if ui.checkbox(&mut grid, "Pixel grid").on_hover_text("Shows when zoomed in").changed() {
@@ -235,6 +248,16 @@ impl App {
                         ("Select nothing", Action::Escape),
                     ] {
                         if ui.button(name).on_hover_text(tip(name, action)).clicked() {
+                            self.act(action);
+                        }
+                    }
+                    for (icon, name, turn) in [
+                        (Icon::FlipHorizontal, "Flip left to right", Transform::FlipHorizontal),
+                        (Icon::FlipVertical, "Flip upside down", Transform::FlipVertical),
+                        (Icon::Rotate, "Turn a quarter", Transform::Rotate),
+                    ] {
+                        let action = Action::Transform(turn);
+                        if self.icon_button(ui, icon, name, Some(action), false, true, 26.0).clicked() {
                             self.act(action);
                         }
                     }

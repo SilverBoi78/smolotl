@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2,
     vec2,
 };
-use pixel_core::{Color, Compositor, Editor, Point, Tool};
+use pixel_core::{Color, Compositor, Editor, FrameId, Point, Tool};
 
 /// Screen pixels per canvas pixel. Whole numbers above 1, so pixels stay even.
 const ZOOMS: [f32; 21] = [
@@ -14,6 +14,23 @@ const ZOOMS: [f32; 21] = [
 ];
 
 const FULL: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1.0, 1.0) };
+
+/// How the artwork is shown and used right now.
+pub struct View<'a> {
+    pub tool: Tool,
+    pub grid: bool,
+    pub onion: bool,
+    /// Frame of the running preview.
+    pub playing: Option<FrameId>,
+    pub theme: &'a Theme,
+}
+
+/// Why a press on the canvas did not draw.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Refused {
+    Playing,
+    HiddenLayer,
+}
 
 pub struct Canvas {
     zoom: f32,
@@ -81,7 +98,8 @@ impl Canvas {
         rect.min + vec2(p.x as f32 + 0.5, p.y as f32 + 0.5) * self.zoom / ppp
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, editor: &mut Editor, tool: Tool, grid: bool, theme: &Theme) {
+    pub fn show(&mut self, ui: &mut egui::Ui, editor: &mut Editor, view: &View) -> Option<Refused> {
+        let &View { tool, grid, theme, .. } = view;
         let (area, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, "Canvas"));
         let ctx = ui.ctx().clone();
@@ -104,9 +122,9 @@ impl Canvas {
         };
         let hover = response.hover_pos().filter(|_| response.hovered());
         self.hover = hover.map(to_pixel).filter(|&p| editor.doc().contains(p));
-        self.draw_with_pointer(&ctx, &response, editor, tool, to_pixel);
+        let refused = self.draw_with_pointer(&ctx, &response, editor, view, to_pixel);
 
-        self.upload(&ctx, editor);
+        self.upload(&ctx, editor, view);
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0.0, theme.back);
         painter.rect_filled(rect.expand(2.0), 0.0, theme.line);
@@ -123,11 +141,12 @@ impl Canvas {
         if grid && self.zoom >= 8.0 {
             draw_grid(&painter, rect.intersect(area), rect.min, cell, ppp);
         }
-        if let Some(s) = editor.selection() {
+        if let Some(s) = editor.selection().filter(|_| view.playing.is_none()) {
             let at = |x: i32, y: i32| rect.min + vec2(x as f32, y as f32) * cell;
             dashes(&painter, Rect::from_min_max(at(s.x, s.y), at(s.right(), s.bottom())));
         }
         self.cursor(&ctx, &painter, &response, editor, tool, hover.map(to_pixel), rect.min, cell);
+        refused
     }
 
     fn navigate(&mut self, ctx: &egui::Context, response: &egui::Response, size: Vec2) {
@@ -158,9 +177,11 @@ impl Canvas {
         ctx: &egui::Context,
         response: &egui::Response,
         editor: &mut Editor,
-        tool: Tool,
+        view: &View,
         to_pixel: impl Fn(Pos2) -> Point,
-    ) {
+    ) -> Option<Refused> {
+        let tool = view.tool;
+        let mut refused = None;
         let space = ctx.input(|i| i.key_down(egui::Key::Space));
         let menu_open = egui::Popup::is_any_open(ctx);
         // Every event, not just the latest position, so fast strokes stay smooth.
@@ -184,6 +205,14 @@ impl Canvas {
                         PointerButton::Secondary if matches!(tool, Tool::Pencil | Tool::Eraser) => Tool::Eraser,
                         _ => continue,
                     };
+                    if view.playing.is_some() {
+                        refused = Some(Refused::Playing);
+                        continue;
+                    }
+                    if used != Tool::Picker && !editor.current_layer().visible {
+                        refused = Some(Refused::HiddenLayer);
+                        continue;
+                    }
                     ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
                     self.button = Some(button);
                     editor.press(used, to_pixel(pos), modifiers.shift);
@@ -203,10 +232,11 @@ impl Canvas {
             self.button = None;
             editor.release();
         }
+        refused
     }
 
     /// Sends changed parts of the picture to the graphics card.
-    fn upload(&mut self, ctx: &egui::Context, editor: &Editor) {
+    fn upload(&mut self, ctx: &egui::Context, editor: &Editor, view: &View) {
         let size = [editor.doc().width, editor.doc().height];
         let options = TextureOptions { minification: egui::TextureFilter::Linear, ..TextureOptions::NEAREST };
         if self.texture.as_ref().is_none_or(|t| t.resolution() != size) {
@@ -214,7 +244,9 @@ impl Canvas {
             self.compositor = Compositor::default();
         }
         let texture = self.texture.as_mut().unwrap();
-        for (r, colors) in self.compositor.update(editor.doc(), editor.frame) {
+        let frame = view.playing.unwrap_or(editor.frame());
+        let onion = (view.onion && view.playing.is_none()).then_some(editor.layer());
+        for (r, colors) in self.compositor.update(editor.doc(), frame, onion) {
             let pixels = colors.iter().map(|&c| color32(c)).collect();
             texture.set_partial(
                 [r.x as usize, r.y as usize],

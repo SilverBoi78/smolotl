@@ -1,6 +1,7 @@
+use crate::animation::Tag;
 use crate::color::{Color, ColorMode, DEFAULT_PALETTE, MAX_PALETTE, Pixel};
 use crate::composite::flatten_pixel;
-use crate::document::{Document, FrameId, LayerId};
+use crate::document::{Document, Frame, FrameId, Layer, LayerId};
 use crate::geometry::{Point, Rect, pt};
 use crate::image::Image;
 use crate::raster;
@@ -66,8 +67,45 @@ pub enum Command {
     Delete,
     Nudge(i32, i32),
     Paste(Clip),
+    /// Turns the selection, or the whole layer without one.
+    Transform(Transform),
     AddColor(Color),
     RemoveColor(usize),
+
+    /// Adds an empty layer above the current one.
+    AddLayer,
+    DuplicateLayer,
+    /// The last layer stays.
+    RemoveLayer,
+    /// Moves the current layer to a position, counted from the bottom.
+    MoveLayer(usize),
+    RenameLayer(String),
+    ShowLayer(LayerId, bool),
+    SetOpacity(u8),
+
+    /// Adds a frame after the current one, empty or with the same artwork.
+    AddFrame {
+        copy: bool,
+    },
+    /// The last frame stays.
+    RemoveFrame,
+    MoveFrame(usize),
+    SetDuration(u32),
+    SetAllDurations(u32),
+    /// Shows the previous frame's artwork of this layer; edits then change both.
+    ShareCel,
+    UnshareCel,
+    /// Replaces a tag, or adds one.
+    SetTag(Option<usize>, Tag),
+    RemoveTag(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transform {
+    FlipHorizontal,
+    FlipVertical,
+    /// A quarter turn clockwise.
+    Rotate,
 }
 
 /// Selected pixels lifted off the layer, so they can be moved again and again
@@ -87,6 +125,18 @@ struct State {
     revision: u64,
     selection: Option<Rect>,
     floating: Option<Arc<Floating>>,
+}
+
+/// Layer and frame being edited.
+type Place = (LayerId, FrameId);
+
+/// One entry of the undo or redo list.
+struct Step {
+    state: State,
+    /// Where the change was made, and where it led. Undo and redo go there, so
+    /// that the change they make can be seen.
+    before: Place,
+    after: Place,
 }
 
 enum Gesture {
@@ -109,15 +159,17 @@ struct Freehand {
 
 pub struct Editor {
     pub settings: Settings,
-    pub layer: LayerId,
-    pub frame: FrameId,
+    layer: LayerId,
+    frame: FrameId,
     state: State,
-    undo: Vec<State>,
-    redo: Vec<State>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// The gesture in progress and the state it started from.
     gesture: Option<(Gesture, State)>,
     /// End of the last freehand stroke, for shift-click lines.
     last_point: Option<Point>,
+    /// A slider is being dragged: its changes join the latest undo step.
+    live: bool,
     revisions: u64,
 }
 
@@ -141,12 +193,55 @@ impl Editor {
             redo: vec![],
             gesture: None,
             last_point: None,
+            live: false,
             revisions: 0,
         }
     }
 
     pub fn doc(&self) -> &Document {
         &self.state.doc
+    }
+
+    pub fn layer(&self) -> LayerId {
+        self.layer
+    }
+
+    pub fn frame(&self) -> FrameId {
+        self.frame
+    }
+
+    pub fn current_layer(&self) -> &Layer {
+        &self.state.doc.layers[self.layer_index()]
+    }
+
+    /// Position of the current layer, counted from the bottom.
+    pub fn layer_index(&self) -> usize {
+        self.state.doc.layers.iter().position(|l| l.id == self.layer).expect("the current layer exists")
+    }
+
+    pub fn frame_index(&self) -> usize {
+        self.state.doc.frame_index(self.frame).expect("the current frame exists")
+    }
+
+    pub fn go_to_layer(&mut self, layer: LayerId) {
+        if self.state.doc.layers.iter().any(|l| l.id == layer) {
+            self.go_to((layer, self.frame));
+        }
+    }
+
+    pub fn go_to_frame(&mut self, frame: FrameId) {
+        if self.state.doc.frame_index(frame).is_some() {
+            self.go_to((self.layer, frame));
+        }
+    }
+
+    fn go_to(&mut self, place: Place) {
+        if place != (self.layer, self.frame) {
+            self.release();
+            self.drop_floating();
+            self.last_point = None;
+            (self.layer, self.frame) = place;
+        }
     }
 
     pub fn selection(&self) -> Option<Rect> {
@@ -175,6 +270,7 @@ impl Editor {
     /// `constrain` (Shift) draws a line from the last stroke, or keeps shapes regular.
     pub fn press(&mut self, tool: Tool, at: Point, constrain: bool) {
         self.release();
+        self.live = false;
         let origin = self.state.clone();
         let gesture = match tool {
             Tool::Pencil | Tool::Eraser => {
@@ -198,7 +294,7 @@ impl Editor {
             Tool::Fill => {
                 self.drop_floating();
                 self.fill(at);
-                return self.commit(origin);
+                return self.commit(origin, (self.layer, self.frame));
             }
             Tool::Shape => {
                 self.drop_floating();
@@ -245,7 +341,7 @@ impl Editor {
         if let Gesture::Freehand(stroke) = gesture {
             self.last_point = Some(stroke.last);
         }
-        self.commit(origin);
+        self.commit(origin, (self.layer, self.frame));
     }
 
     /// Abandons the gesture in progress.
@@ -257,8 +353,26 @@ impl Editor {
 
     // ---- commands ----
 
+    /// Like `run`, for a slider that is being dragged: all calls until
+    /// `end_live` are undone together.
+    pub fn run_live(&mut self, command: Command) {
+        let steps = self.undo.len();
+        let joined = std::mem::take(&mut self.live);
+        self.run(command);
+        if joined && self.undo.len() > steps {
+            self.undo.pop();
+        }
+        self.live = joined || self.undo.len() > steps;
+    }
+
+    pub fn end_live(&mut self) {
+        self.live = false;
+    }
+
     pub fn run(&mut self, command: Command) {
         self.release();
+        self.live = false;
+        let place = (self.layer, self.frame);
         let origin = self.state.clone();
         match command {
             Command::Undo => return self.step_history(true),
@@ -301,8 +415,115 @@ impl Editor {
                     doc.palette.remove(i);
                 }
             }
+            Command::Transform(t) => self.transform(t),
+            other => {
+                self.drop_floating();
+                self.arrange(other);
+            }
         }
-        self.commit(origin);
+        self.commit(origin, place);
+    }
+
+    /// Commands that change layers, frames and tags rather than pixels.
+    fn arrange(&mut self, command: Command) {
+        let (l, f) = (self.layer_index(), self.frame_index());
+        let (layer, frame) = (self.layer, self.frame);
+        let doc = &mut self.state.doc;
+        match command {
+            Command::AddLayer | Command::DuplicateLayer => {
+                let id = LayerId(doc.layers.iter().map(|l| l.id.0).max().unwrap_or(0) + 1);
+                let new = if matches!(command, Command::DuplicateLayer) {
+                    for f in doc.frames.clone() {
+                        doc.copy_cel((layer, f.id), (id, f.id));
+                    }
+                    Layer { id, name: format!("{} copy", doc.layers[l].name), ..doc.layers[l].clone() }
+                } else {
+                    Layer { id, name: format!("Layer {}", id.0), visible: true, opacity: 255 }
+                };
+                doc.layers.insert(l + 1, new);
+                self.layer = id;
+            }
+            Command::RemoveLayer if doc.layers.len() > 1 => {
+                doc.layers.remove(l);
+                self.layer = doc.layers[l.saturating_sub(1)].id;
+                doc.tidy();
+            }
+            Command::MoveLayer(to) => {
+                let moved = doc.layers.remove(l);
+                doc.layers.insert(to.min(doc.layers.len()), moved);
+            }
+            Command::RenameLayer(name) => doc.layers[l].name = name,
+            Command::ShowLayer(id, visible) => {
+                doc.layers.iter_mut().filter(|l| l.id == id).for_each(|l| l.visible = visible);
+            }
+            Command::SetOpacity(opacity) => doc.layers[l].opacity = opacity,
+
+            Command::AddFrame { copy } => {
+                let id = FrameId(doc.frames.iter().map(|f| f.id.0).max().unwrap_or(0) + 1);
+                if copy {
+                    for l in doc.layers.clone() {
+                        doc.copy_cel((l.id, frame), (l.id, id));
+                    }
+                }
+                // A tag that ends here grows, so drawing on in `walk` stays in `walk`.
+                for i in 0..doc.tags.len() {
+                    let (a, b) = doc.tag_range(&doc.tags[i]);
+                    if b == f && a < b {
+                        (doc.tags[i].from, doc.tags[i].to) = (doc.frames[a].id, id);
+                    }
+                }
+                doc.frames.insert(f + 1, Frame { id, ..doc.frames[f].clone() });
+                self.frame = id;
+            }
+            Command::RemoveFrame if doc.frames.len() > 1 => {
+                let ranges: Vec<_> = doc.tags.iter().map(|t| doc.tag_range(t)).collect();
+                let old = doc.frames.clone();
+                doc.frames.remove(f);
+                let mut kept = vec![];
+                for (mut tag, (mut a, mut b)) in std::mem::take(&mut doc.tags).into_iter().zip(ranges) {
+                    if a == f && b == f {
+                        continue;
+                    }
+                    if a == f {
+                        a += 1;
+                    } else if b == f {
+                        b -= 1;
+                    }
+                    (tag.from, tag.to) = (old[a].id, old[b].id);
+                    kept.push(tag);
+                }
+                doc.tags = kept;
+                self.frame = doc.frames[f.min(doc.frames.len() - 1)].id;
+                doc.tidy();
+            }
+            Command::MoveFrame(to) => {
+                let moved = doc.frames.remove(f);
+                doc.frames.insert(to.min(doc.frames.len()), moved);
+            }
+            Command::SetDuration(ms) => doc.frames[f].duration_ms = ms.max(1),
+            Command::SetAllDurations(ms) => doc.frames.iter_mut().for_each(|f| f.duration_ms = ms.max(1)),
+            Command::ShareCel if f > 0 => {
+                match doc.cels.get(&(layer, doc.frames[f - 1].id)).copied() {
+                    Some(image) => doc.cels.insert((layer, frame), image),
+                    // Nothing to show there, but later drawings should appear in both.
+                    None => {
+                        let previous = doc.frames[f - 1].id;
+                        doc.image_mut(layer, previous);
+                        doc.cels.insert((layer, frame), doc.cels[&(layer, previous)])
+                    }
+                };
+                doc.tidy();
+            }
+            Command::UnshareCel if doc.is_shared(layer, frame) => doc.copy_cel((layer, frame), (layer, frame)),
+            Command::SetTag(i, tag) => match i.and_then(|i| doc.tags.get_mut(i)) {
+                Some(old) => *old = tag,
+                None => doc.tags.push(tag),
+            },
+            Command::RemoveTag(i) if i < doc.tags.len() => {
+                doc.tags.remove(i);
+            }
+            _ => {}
+        }
     }
 
     /// The selected pixels, or the whole layer without a selection.
@@ -322,13 +543,16 @@ impl Editor {
 
     fn step_history(&mut self, back: bool) {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        if let Some(state) = from.pop() {
-            to.push(std::mem::replace(&mut self.state, state));
+        if let Some(mut step) = from.pop() {
+            std::mem::swap(&mut self.state, &mut step.state);
+            (self.layer, self.frame) = if back { step.before } else { step.after };
+            to.push(step);
+            self.last_point = None;
         }
     }
 
     /// Records an undo step if anything is different from `origin`.
-    fn commit(&mut self, origin: State) {
+    fn commit(&mut self, origin: State, before: Place) {
         let changed = self.state.doc != origin.doc;
         if !changed && self.state.selection == origin.selection {
             return;
@@ -340,7 +564,7 @@ impl Editor {
         if self.undo.len() == MAX_UNDO {
             self.undo.remove(0);
         }
-        self.undo.push(origin);
+        self.undo.push(Step { state: origin, before, after: (self.layer, self.frame) });
         self.redo.clear();
     }
 
@@ -504,22 +728,55 @@ impl Editor {
     }
 
     fn move_selection(&mut self, to: Rect) {
-        let floating = match self.state.floating.clone() {
-            Some(f) => f,
-            None => {
-                let area = self.selected_area();
-                let doc = &self.state.doc;
-                let image = doc.image(self.layer, self.frame);
-                let pixels = area.points().map(|p| image.map_or(Pixel::CLEAR, |i| i.get(p))).collect();
-                let mut base = doc.clone();
-                if image.is_some() {
-                    let under = base.image_mut(self.layer, self.frame);
-                    area.points().for_each(|p| under.set(p, Pixel::CLEAR));
-                }
-                Arc::new(Floating { base, width: area.w, pixels })
-            }
-        };
+        let floating = self.lift();
         self.place(floating, to);
+    }
+
+    /// Takes the selected pixels off the layer, unless they already are.
+    fn lift(&self) -> Arc<Floating> {
+        if let Some(floating) = &self.state.floating {
+            return floating.clone();
+        }
+        let area = self.selected_area();
+        let doc = &self.state.doc;
+        let image = doc.image(self.layer, self.frame);
+        let pixels = area.points().map(|p| image.map_or(Pixel::CLEAR, |i| i.get(p))).collect();
+        let mut base = doc.clone();
+        if image.is_some() {
+            let under = base.image_mut(self.layer, self.frame);
+            area.points().for_each(|p| under.set(p, Pixel::CLEAR));
+        }
+        Arc::new(Floating { base, width: area.w, pixels })
+    }
+
+    fn transform(&mut self, transform: Transform) {
+        let whole_layer = self.state.selection.is_none();
+        let area = self.selected_area();
+        let old = self.lift();
+        let (w, h) = (area.w, area.h);
+        let (new_w, new_h) = if transform == Transform::Rotate { (h, w) } else { (w, h) };
+        let source = |x: i32, y: i32| match transform {
+            Transform::FlipHorizontal => (w - 1 - x, y),
+            Transform::FlipVertical => (x, h - 1 - y),
+            Transform::Rotate => (y, h - 1 - x),
+        };
+        let pixels = Rect::new(0, 0, new_w, new_h).points().map(|p| {
+            let (x, y) = source(p.x, p.y);
+            old.pixels[(y * w + x) as usize]
+        });
+        let new = Floating { base: old.base.clone(), width: new_w, pixels: pixels.collect() };
+        // Turns about the middle. Rounding the same way for both shapes brings
+        // four quarter turns back to where they started.
+        let to = Rect::new(
+            area.x + w.div_euclid(2) - new_w.div_euclid(2),
+            area.y + h.div_euclid(2) - new_h.div_euclid(2),
+            new_w,
+            new_h,
+        );
+        self.place(Arc::new(new), to);
+        if whole_layer {
+            (self.state.floating, self.state.selection) = (None, None);
+        }
     }
 
     fn place(&mut self, floating: Arc<Floating>, at: Rect) {
@@ -572,7 +829,7 @@ mod tests {
 
     /// `R` red, `B` blue, `?` other, `.` clear.
     fn show(e: &Editor) -> String {
-        let colors = flatten(e.doc(), e.frame);
+        let colors = flatten(e.doc(), e.frame());
         let rows = colors.chunks(e.doc().width).map(|row| {
             row.iter()
                 .map(|&c| {
@@ -758,6 +1015,150 @@ mod tests {
         assert_eq!(e.settings.color, RED);
     }
 
+    #[test]
+    fn flips_and_turns() {
+        let mut e = editor(4, 3);
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (1, 0)]);
+        stroke(&mut e, Tool::Pencil, &[(0, 1)]);
+        e.run(Command::Transform(Transform::FlipHorizontal));
+        assert_eq!(show(&e), "..RR\n...R\n....");
+        assert_eq!(e.selection(), None);
+        e.run(Command::Transform(Transform::FlipVertical));
+        assert_eq!(show(&e), "....\n...R\n..RR");
+        stroke(&mut e, Tool::Select, &[(2, 1), (3, 2)]);
+        let before = show(&e);
+        e.run(Command::Transform(Transform::Rotate));
+        assert_eq!(show(&e), "....\n..R.\n..RR");
+        (0..3).for_each(|_| e.run(Command::Transform(Transform::Rotate)));
+        assert_eq!(show(&e), before, "four quarter turns change nothing");
+        // Also for uneven selections, even where they leave the canvas.
+        stroke(&mut e, Tool::Select, &[(1, 1), (3, 2)]);
+        let at = e.selection();
+        (0..4).for_each(|_| e.run(Command::Transform(Transform::Rotate)));
+        assert_eq!((show(&e), e.selection()), (before, at));
+    }
+
+    #[test]
+    fn frames_are_separate_until_shared() {
+        let mut e = editor(3, 1);
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        let first = e.frame();
+        e.run(Command::AddFrame { copy: true });
+        let second = e.frame();
+        assert_ne!(first, second);
+        stroke(&mut e, Tool::Pencil, &[(1, 0)]);
+        assert_eq!(show(&e), "RR.");
+        e.go_to_frame(first);
+        assert_eq!(show(&e), "R..");
+        e.go_to_frame(second);
+        e.run(Command::ShareCel);
+        assert_eq!(show(&e), "R..");
+        assert_eq!(e.doc().images.len(), 1, "the replaced drawing is gone");
+        stroke(&mut e, Tool::Pencil, &[(2, 0)]);
+        e.go_to_frame(first);
+        assert_eq!(show(&e), "R.R");
+        e.run(Command::UnshareCel);
+        stroke(&mut e, Tool::Eraser, &[(0, 0)]);
+        e.go_to_frame(second);
+        assert_eq!(show(&e), "R.R");
+        e.run(Command::AddFrame { copy: false });
+        assert_eq!(show(&e), "...");
+    }
+
+    #[test]
+    fn undo_and_redo_go_to_the_change() {
+        let mut e = editor(2, 1);
+        let first = e.frame();
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        e.run(Command::AddFrame { copy: false });
+        let second = e.frame();
+        stroke(&mut e, Tool::Pencil, &[(1, 0)]);
+        e.go_to_frame(first);
+        e.run(Command::Undo);
+        assert_eq!((e.frame(), show(&e).as_str()), (second, ".."));
+        e.run(Command::Undo);
+        assert_eq!((e.frame(), e.doc().frames.len()), (first, 1));
+        e.run(Command::Undo);
+        e.run(Command::Redo);
+        assert_eq!((e.frame(), show(&e).as_str()), (first, "R."));
+        e.run(Command::Redo);
+        e.run(Command::Redo);
+        assert_eq!((e.frame(), show(&e).as_str()), (second, ".R"));
+    }
+
+    #[test]
+    fn changing_frames_puts_down_moved_pixels() {
+        let mut e = editor(3, 1);
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        stroke(&mut e, Tool::Select, &[(0, 0), (1, 0)]);
+        e.run(Command::Nudge(1, 0));
+        e.run(Command::AddFrame { copy: false });
+        e.run(Command::Nudge(1, 0));
+        assert_eq!(show(&e), "...", "the pixels stay on their own frame");
+        e.go_to_frame(FrameId(1));
+        assert_eq!(show(&e), ".R.");
+    }
+
+    #[test]
+    fn tags_follow_their_frames() {
+        use crate::animation::Direction;
+        let mut e = editor(1, 1);
+        (0..3).for_each(|_| e.run(Command::AddFrame { copy: false }));
+        let ids: Vec<_> = e.doc().frames.iter().map(|f| f.id).collect();
+        let tag =
+            |a: usize, b: usize| Tag { name: "t".into(), from: ids[a], to: ids[b], direction: Direction::Forward };
+        e.run(Command::SetTag(None, tag(1, 2)));
+        e.run(Command::SetTag(None, tag(3, 3)));
+        let ranges = |e: &Editor| e.doc().tags.iter().map(|t| e.doc().tag_range(t)).collect::<Vec<_>>();
+        e.go_to_frame(ids[2]);
+        e.run(Command::AddFrame { copy: false });
+        assert_eq!(ranges(&e), [(1, 3), (4, 4)], "grows at its end");
+        e.go_to_frame(ids[1]);
+        e.run(Command::RemoveFrame);
+        assert_eq!(ranges(&e), [(1, 2), (3, 3)]);
+        e.go_to_frame(ids[3]);
+        e.run(Command::RemoveFrame);
+        assert_eq!(ranges(&e), [(1, 2)], "a tag without frames goes away");
+        e.go_to_frame(ids[0]);
+        e.run(Command::MoveFrame(9));
+        assert_eq!(ranges(&e), [(0, 1)]);
+    }
+
+    #[test]
+    fn layers_can_be_arranged() {
+        let mut e = editor(1, 1);
+        let names = |e: &Editor| e.doc().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(",");
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        e.run(Command::RemoveLayer);
+        assert_eq!(names(&e), "Layer 1", "the last layer stays");
+        e.run(Command::DuplicateLayer);
+        assert_eq!((names(&e).as_str(), show(&e).as_str()), ("Layer 1,Layer 1 copy", "R"));
+        stroke(&mut e, Tool::Eraser, &[(0, 0)]);
+        assert_eq!(show(&e), "R", "the copy is separate");
+        e.run(Command::RenameLayer("Top".into()));
+        e.run(Command::MoveLayer(0));
+        assert_eq!((names(&e).as_str(), e.layer_index()), ("Top,Layer 1", 0));
+        e.run(Command::AddLayer);
+        assert_eq!(names(&e), "Top,Layer 3,Layer 1");
+        e.run(Command::RemoveLayer);
+        assert_eq!((names(&e).as_str(), e.current_layer().name.as_str()), ("Top,Layer 1", "Top"));
+    }
+
+    #[test]
+    fn dragging_a_slider_is_one_undo_step() {
+        let mut e = editor(1, 1);
+        for o in [200, 150, 150, 90] {
+            e.run_live(Command::SetOpacity(o));
+        }
+        e.end_live();
+        e.run_live(Command::SetOpacity(10));
+        e.end_live();
+        e.run(Command::Undo);
+        assert_eq!(e.current_layer().opacity, 90);
+        e.run(Command::Undo);
+        assert_eq!((e.current_layer().opacity, e.can_undo()), (255, false));
+    }
+
     /// Any sequence of edits, fully undone, restores every earlier picture.
     #[test]
     fn random_edits_undo_and_redo_exactly() {
@@ -770,7 +1171,7 @@ mod tests {
         };
         for _ in 0..40 {
             let mut e = editor(70, 66);
-            let mut seen = vec![(e.revision(), e.selection(), show(&e))];
+            let mut seen = vec![(e.revision(), e.selection(), e.doc().clone())];
             for _ in 0..60 {
                 let steps = e.undo.len();
                 e.settings.color = Color::rgba(rnd(256) as u8, 0, 0, [0, 128, 255][rnd(3) as usize]);
@@ -779,7 +1180,7 @@ mod tests {
                 e.settings.shape_filled = rnd(2) == 0;
                 let mut at = || (rnd(90) - 10, rnd(86) - 10);
                 let points = [at(), at(), at()];
-                match rnd(12) {
+                match rnd(30) {
                     0 => e.run(Command::Delete),
                     1 => e.run(Command::Deselect),
                     2 => e.run(Command::Nudge(rnd(20) - 10, rnd(20) - 10)),
@@ -792,11 +1193,38 @@ mod tests {
                     6 | 7 => stroke(&mut e, Tool::Select, &points),
                     8 => stroke(&mut e, Tool::Eraser, &points),
                     9 => stroke(&mut e, Tool::Shape, &points),
+                    10 => e.run(Command::Transform(
+                        [Transform::FlipHorizontal, Transform::FlipVertical, Transform::Rotate][rnd(3) as usize],
+                    )),
+                    11 | 12 => e.run(Command::AddFrame { copy: rnd(2) == 0 }),
+                    13 => e.run(Command::RemoveFrame),
+                    14 => e.run(Command::MoveFrame(rnd(6) as usize)),
+                    15 => e.run(Command::ShareCel),
+                    16 => e.run(Command::UnshareCel),
+                    17 => e.run(Command::AddLayer),
+                    18 => e.run(Command::DuplicateLayer),
+                    19 => e.run(Command::RemoveLayer),
+                    20 => e.run(Command::MoveLayer(rnd(4) as usize)),
+                    21 => {
+                        e.run_live(Command::SetOpacity(rnd(256) as u8));
+                        e.end_live();
+                    }
+                    22 => e.run(Command::ShowLayer(e.layer(), rnd(2) == 0)),
+                    23 => {
+                        let pick = |n: i32| e.doc().frames[n as usize % e.doc().frames.len()].id;
+                        let (from, to) = (pick(rnd(9)), pick(rnd(9)));
+                        let direction = crate::animation::Direction::PingPong;
+                        e.run(Command::SetTag(None, Tag { name: "x".into(), from, to, direction }));
+                    }
+                    24 => e.go_to_frame(e.doc().frames[rnd(9) as usize % e.doc().frames.len()].id),
+                    25 => e.go_to_layer(e.doc().layers[rnd(9) as usize % e.doc().layers.len()].id),
                     _ => stroke(&mut e, Tool::Pencil, &points),
                 }
                 assert!(e.undo.len() <= steps + 1, "one action is one step");
+                // Going elsewhere puts moved pixels down, which cuts the selection to the canvas.
+                seen.last_mut().unwrap().1 = if e.undo.len() == steps { e.selection() } else { seen.last().unwrap().1 };
                 if e.undo.len() > steps {
-                    seen.push((e.revision(), e.selection(), show(&e)));
+                    seen.push((e.revision(), e.selection(), e.doc().clone()));
                 }
             }
             for (redo, order) in
@@ -804,7 +1232,17 @@ mod tests {
             {
                 for i in order {
                     e.run(if redo { Command::Redo } else { Command::Undo });
-                    assert!((e.revision(), e.selection(), show(&e)) == seen[i], "step {i}");
+                    assert_eq!(e.revision(), seen[i].0, "step {i}");
+                    assert_eq!(e.selection(), seen[i].1, "step {i}");
+                    assert!(*e.doc() == seen[i].2, "step {i}");
+                    assert!(
+                        e.doc().tags.iter().all(|t| e
+                            .doc()
+                            .frame_index(t.from)
+                            .and(e.doc().frame_index(t.to))
+                            .is_some())
+                    );
+                    let _ = (e.layer_index(), e.frame_index()); // panics if they are gone
                 }
             }
             assert!(!e.can_redo());

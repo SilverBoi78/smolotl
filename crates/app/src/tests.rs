@@ -3,6 +3,7 @@
 use crate::app::{App, Ask, Next};
 use crate::clipboard::Clipboard;
 use crate::dialogs::Dialog;
+use crate::export::{Export, Kind};
 use crate::settings::Folders;
 use eframe::egui::{self, Key, Modifiers, PointerButton, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -28,7 +29,7 @@ fn at(ui: &Ui, x: i32, y: i32) -> egui::Pos2 {
 
 fn color(ui: &Ui, x: i32, y: i32) -> Color {
     let e = &ui.state().editor;
-    flatten_pixel(e.doc(), e.frame, Point { x, y })
+    flatten_pixel(e.doc(), e.frame(), Point { x, y })
 }
 
 fn drag_with(ui: &mut Ui, button: PointerButton, modifiers: Modifiers, points: &[(i32, i32)]) {
@@ -261,11 +262,12 @@ fn a_png_opens_as_new_artwork_and_exports() {
     let mut ui = start(home.path(), Some(png.clone()));
     assert_eq!((ui.state().path.clone(), ui.state().name.as_str()), (None, "tile"));
     press(&mut ui, Modifiers::COMMAND, Key::E);
+    let big = Export { kind: Kind::Picture, scale: 4, ..Default::default() };
     click(&mut ui, "4×");
     click(&mut ui, "Choose file…");
-    assert_eq!(ui.state_mut().ask.take(), Some(Ask::Export { scale: 4 }));
+    assert_eq!(ui.state_mut().ask.take(), Some(Ask::Export(big.clone())));
     let out = home.path().join("big.png");
-    ui.state_mut().answer(Ask::Export { scale: 4 }, Some(out.clone()));
+    ui.state_mut().answer(Ask::Export(big), Some(out.clone()));
     let big = pixel_io::decode_png(&std::fs::read(out).unwrap()).unwrap();
     assert_eq!((big.width, big.height, big.colors[3], big.colors[4]), (8, 4, Color::rgb(1, 2, 3), Color::CLEAR));
 }
@@ -336,6 +338,278 @@ fn zoom_keeps_drawing_under_the_pointer() {
     assert_eq!(color(&ui, 7, 9).a, 255);
 }
 
+/// Right-clicks something and chooses from its menu.
+fn choose(ui: &mut Ui, label: &str, item: &str) {
+    ui.get_by_label(label).click_secondary();
+    ui.run_steps(3);
+    click(ui, item);
+}
+
+fn drag_between(ui: &mut Ui, from: egui::Pos2, to: egui::Pos2) {
+    ui.hover_at(from);
+    ui.step();
+    ui.drag_at(from);
+    ui.step();
+    for i in 1..=4 {
+        ui.hover_at(from + (to - from) * (i as f32 / 4.0));
+        ui.step();
+    }
+    ui.drop_at(to);
+    ui.run_steps(3);
+}
+
+fn layer_names(ui: &Ui) -> Vec<String> {
+    ui.state().editor.doc().layers.iter().map(|l| l.name.clone()).collect()
+}
+
+/// Three frames with a dot at x = 1, 2 and 3.
+fn three_frames(home: &Path) -> Ui {
+    let mut ui = start(home, None);
+    click(&mut ui, "Animate");
+    press(&mut ui, Modifiers::NONE, Key::N);
+    for i in 1..=3 {
+        click(&mut ui, &format!("Frame {i}"));
+        drag(&mut ui, &[(i, 0)]);
+    }
+    ui
+}
+
+/// The x of the dot in each frame.
+fn dots(ui: &Ui) -> Vec<i32> {
+    let doc = ui.state().editor.doc();
+    let dot = |f| (0..32).find(|&x| flatten_pixel(doc, f, Point { x, y: 0 }).a > 0).unwrap_or(-1);
+    doc.frames.iter().map(|f| dot(f.id)).collect()
+}
+
+#[test]
+fn frames_can_be_added_visited_and_reordered() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    assert_eq!(dots(&ui), [1, 2, 3]);
+    press(&mut ui, Modifiers::NONE, Key::Period);
+    assert_eq!(ui.state().editor.frame_index(), 0, "goes around");
+    press(&mut ui, Modifiers::NONE, Key::Comma);
+    assert_eq!(ui.state().editor.frame_index(), 2);
+    let (from, to) = (ui.get_by_label("Frame 1").rect().center(), ui.get_by_label("Frame 3").rect().center());
+    drag_between(&mut ui, from, to);
+    assert_eq!(dots(&ui), [2, 3, 1]);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(dots(&ui), [1, 2, 3]);
+    choose(&mut ui, "Frame 2", "Delete");
+    assert_eq!(dots(&ui), [1, 3]);
+    choose(&mut ui, "Frame 2", "Share drawing with previous frame");
+    assert_eq!(dots(&ui), [1, 1]);
+    drag(&mut ui, &[(0, 0)]);
+    assert_eq!(dots(&ui), [0, 0], "a shared drawing changes everywhere");
+    choose(&mut ui, "Frame 1", "Make drawing separate");
+    drag_with(&mut ui, PointerButton::Secondary, Modifiers::NONE, &[(0, 0)]);
+    assert_eq!(dots(&ui), [1, 0]);
+    click(&mut ui, "Add frame");
+    choose(&mut ui, "Frame 1", "Add empty frame");
+    assert_eq!(dots(&ui), [1, -1, 1, 0]);
+}
+
+#[test]
+fn playing_shows_frames_without_changing_anything() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    click(&mut ui, "Frame 1");
+    let doc = ui.state().editor.doc().clone();
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    let mut seen = vec![];
+    for _ in 0..30 {
+        ui.step();
+        let shown = ui.state().playing.unwrap();
+        if seen.last() != Some(&shown) {
+            seen.push(shown);
+        }
+    }
+    let ids: Vec<_> = doc.frames.iter().map(|f| f.id).collect();
+    assert!(seen.starts_with(&ids) && seen.len() >= 4, "{seen:?} {ids:?}");
+    // Zooming leaves it running, touching the canvas only stops it.
+    press(&mut ui, Modifiers::NONE, Key::Plus);
+    assert!(ui.state().playback.is_some());
+    drag(&mut ui, &[(9, 9), (12, 9)]);
+    assert!(ui.state().playback.is_none());
+    assert_eq!((ui.state().editor.frame_index(), ui.state().editor.doc()), (0, &doc));
+    click(&mut ui, "Play");
+    click(&mut ui, "Stop");
+    assert!(ui.state().playback.is_none());
+    click(&mut ui, "Play");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert!(ui.state().playback.is_none());
+}
+
+#[test]
+fn frame_time_can_be_set() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    let field = ui.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Frame time").rect().center();
+    let times = |ui: &Ui| ui.state().editor.doc().frames.iter().map(|f| f.duration_ms).collect::<Vec<_>>();
+    drag_between(&mut ui, field, field + vec2(60.0, 0.0));
+    let new = times(&ui)[2];
+    assert!(new > 100, "{new}");
+    assert_eq!(times(&ui), [100, 100, new]);
+    click(&mut ui, "Use for all");
+    assert_eq!(times(&ui), [new; 3]);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(times(&ui), [100; 3], "a drag is one undo step");
+}
+
+#[test]
+fn tags_can_be_made_changed_and_removed() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    click(&mut ui, "Frame 2");
+    click(&mut ui, "Add tag…");
+    ui.event(egui::Event::Text("walk".into()));
+    ui.run_steps(2);
+    click(&mut ui, "Back and forth");
+    click(&mut ui, "Create tag");
+    let doc = ui.state().editor.doc();
+    assert_eq!((doc.tags[0].name.as_str(), doc.tag_range(&doc.tags[0])), ("walk", (1, 2)));
+    // Playing inside a tag stays there.
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    let first = ui.state().editor.doc().frames[0].id;
+    for _ in 0..30 {
+        ui.step();
+        assert_ne!(ui.state().playing, Some(first));
+    }
+    click(&mut ui, "Tag walk");
+    ui.event(egui::Event::Text("er".into()));
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.state().editor.doc().tags[0].name, "walker");
+    assert!(ui.state().playback.is_none(), "Enter in a dialog does not play");
+    click(&mut ui, "Tag walker");
+    click(&mut ui, "Delete tag");
+    assert!(ui.state().editor.doc().tags.is_empty());
+}
+
+#[test]
+fn layers_can_be_managed() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    let first = layer_names(&ui)[0].clone();
+    drag(&mut ui, &[(1, 1)]);
+    click(&mut ui, "Add layer");
+    let second = layer_names(&ui)[1].clone();
+    click(&mut ui, "#b13e53");
+    drag(&mut ui, &[(1, 1)]);
+    let (ink, red) = (Color::rgb(0x1a, 0x1c, 0x2c), Color::rgb(0xb1, 0x3e, 0x53));
+    assert_eq!(color(&ui, 1, 1), red);
+
+    click(&mut ui, &format!("Hide {second}"));
+    assert_eq!(color(&ui, 1, 1), ink);
+    drag(&mut ui, &[(5, 5)]);
+    assert_eq!(ui.state().editor.current_layer().name, second);
+    assert_eq!(color(&ui, 5, 5).a, 0);
+    assert!(ui.state().notice.as_ref().unwrap().0.contains("layer is hidden"));
+    click(&mut ui, &format!("Show {second}"));
+
+    let (from, to) = (ui.get_by_label(&second).rect().center(), ui.get_by_label(&first).rect().center());
+    drag_between(&mut ui, from, to);
+    assert_eq!(layer_names(&ui), [second.clone(), first.clone()]);
+    assert_eq!(color(&ui, 1, 1), ink);
+    choose(&mut ui, &second, "Move up");
+    assert_eq!(color(&ui, 1, 1), red);
+
+    choose(&mut ui, &second, "Rename");
+    press(&mut ui, Modifiers::COMMAND, Key::A);
+    ui.event(egui::Event::Text("hat".into()));
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert_eq!(layer_names(&ui), [first.clone(), "hat".into()]);
+    choose(&mut ui, "hat", "Rename");
+    ui.event(egui::Event::Text("nope".into()));
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert_eq!(layer_names(&ui)[1], "hat", "Escape keeps the old name");
+
+    let slider = ui.get_by_role(egui::accesskit::Role::Slider).rect();
+    drag_between(&mut ui, slider.right_center() - vec2(8.0, 0.0), slider.center());
+    let opacity = ui.state().editor.current_layer().opacity;
+    assert!((90..170).contains(&opacity), "{opacity}");
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(ui.state().editor.current_layer().opacity, 255);
+    choose(&mut ui, "hat", "Delete");
+    assert_eq!(layer_names(&ui), [first]);
+}
+
+#[test]
+fn flipping_and_turning() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    drag(&mut ui, &[(1, 2)]);
+    press(&mut ui, Modifiers::NONE, Key::H);
+    assert_eq!(color(&ui, 30, 2).a, 255);
+    press(&mut ui, Modifiers::NONE, Key::M);
+    press(&mut ui, Modifiers::COMMAND, Key::A);
+    click(&mut ui, "Flip upside down");
+    assert_eq!((color(&ui, 30, 29).a, color(&ui, 30, 2).a), (255, 0));
+}
+
+#[test]
+fn animations_export_as_sheet_and_gif() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    press(&mut ui, Modifiers::COMMAND, Key::E);
+    click(&mut ui, "2×");
+    click(&mut ui, "Choose file…");
+    let Some(Ask::Export(sheet)) = ui.state_mut().ask.take() else { panic!() };
+    assert_eq!((sheet.kind, sheet.scale), (Kind::Sheet, 2));
+
+    // Data that belongs to something else is not replaced.
+    let (png, json) = (home.path().join("hero.png"), home.path().join("hero.json"));
+    std::fs::write(&json, "mine").unwrap();
+    ui.state_mut().answer(Ask::Export(sheet.clone()), Some(png.clone()));
+    assert!(matches!(ui.state().dialog, Some(Dialog::Message { .. })) && !png.exists());
+    assert_eq!(std::fs::read(&json).unwrap(), b"mine");
+    std::fs::remove_file(&json).unwrap();
+    ui.state_mut().dialog = None;
+    for _ in 0..2 {
+        // The second time replaces both.
+        ui.state_mut().answer(Ask::Export(sheet.clone()), Some(png.clone()));
+        assert!(ui.state().dialog.is_none());
+    }
+    let image = pixel_io::decode_png(&std::fs::read(&png).unwrap()).unwrap();
+    assert_eq!((image.width, image.height), (3 * 64, 64));
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    assert_eq!((data["frames"].as_array().unwrap().len(), &data["meta"]["image"]), (3, &"hero.png".into()));
+
+    press(&mut ui, Modifiers::COMMAND, Key::E);
+    click(&mut ui, "Animated GIF");
+    click(&mut ui, "Choose file…");
+    let Some(Ask::Export(gif)) = ui.state_mut().ask.take() else { panic!() };
+    ui.state_mut().answer(Ask::Export(gif), Some(home.path().join("hero")));
+    assert!(std::fs::read(home.path().join("hero.gif")).unwrap().starts_with(b"GIF89a"));
+}
+
+#[test]
+fn everything_fits_the_smallest_window() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    for _ in 0..8 {
+        click(&mut ui, "Add layer");
+    }
+    ui.set_size(vec2(720.0, 480.0));
+    press(&mut ui, Modifiers::NONE, Key::M);
+    press(&mut ui, Modifiers::COMMAND, Key::A);
+    ui.run_steps(5);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
+    for label in ["Select nothing", "Turn a quarter", "Add tag…", "Play", "Add layer", "Export", "Menu"] {
+        let rect = ui.get_by_label(label).rect();
+        assert!(window.contains_rect(rect), "{label} {rect}");
+    }
+    let (colour, layers) = (ui.get_by_label("#1a1c2c").rect(), ui.get_by_label("Add layer").rect());
+    assert!(colour.bottom() < layers.top(), "{colour} {layers}");
+    ui.state_mut().dialog = Some(Dialog::Shortcuts);
+    ui.run_steps(5);
+    let close = ui.get_by_label("Close").rect();
+    assert!(window.contains_rect(close), "{close}");
+    if let Some(folder) = std::env::var_os("PIXEL_SHOTS").map(PathBuf::from) {
+        ui.render().unwrap().save(folder.join("small.png")).unwrap();
+    }
+}
+
 /// `PIXEL_SHOTS=folder cargo test -p pixel-art-tool shots` saves pictures of the app.
 #[test]
 fn shots() {
@@ -373,4 +647,39 @@ fn shots() {
     ui.state_mut().dialog = Some(Dialog::Shortcuts);
     ui.run_steps(3);
     shoot(&mut ui, "keys.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+
+    // The slime hops.
+    ui.state_mut().prefs.dark = true;
+    crate::theme::apply(&ui.ctx.clone(), true);
+    press(&mut ui, Modifiers::NONE, Key::Quote);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    let names = ["Slime", "Shadow"];
+    choose(&mut ui, "Layer 1", "Rename");
+    press(&mut ui, Modifiers::COMMAND, Key::A);
+    ui.event(egui::Event::Text(names[0].into()));
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    for steps in [2, 3, 0, -2, -3] {
+        press(&mut ui, Modifiers::NONE, Key::N);
+        press(&mut ui, Modifiers::COMMAND, Key::A);
+        for _ in 0..i32::abs(steps) {
+            press(&mut ui, Modifiers::NONE, if steps > 0 { Key::ArrowUp } else { Key::ArrowDown });
+        }
+        press(&mut ui, Modifiers::NONE, Key::Escape);
+    }
+    click(&mut ui, "Add layer");
+    choose(&mut ui, "Frame 2", "New tag from here…");
+    ui.event(egui::Event::Text("hop".into()));
+    ui.run_steps(2);
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    click(&mut ui, "Frame 3");
+    click(&mut ui, "Slime");
+    click(&mut ui, "Pencil");
+    ui.run_steps(5);
+    shoot(&mut ui, "animation.png");
+    press(&mut ui, Modifiers::COMMAND, Key::E);
+    shoot(&mut ui, "export-animation.png");
+    let sheet = Export { block: true, ..Default::default() };
+    ui.state_mut().export_to(&folder.join("slime.png"), &sheet);
+    ui.state_mut().export_to(&folder.join("slime.gif"), &Export { kind: Kind::Gif, scale: 8, ..sheet });
 }

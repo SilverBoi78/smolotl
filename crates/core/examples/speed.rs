@@ -12,14 +12,14 @@ fn main() {
         }
         let mut editor = Editor::new(doc);
         for id in 1..=layers {
-            editor.layer = LayerId(id);
+            editor.go_to_layer(LayerId(id));
             editor.settings.color = Color::rgb(id as u8 * 9, 80, 160);
             editor.press(Tool::Fill, Point { x: 0, y: 0 }, false);
         }
         editor.settings = Settings { size: 8, color: Color::rgb(255, 0, 0), ..editor.settings.clone() };
         let mut view = Compositor::default();
         let start = Instant::now();
-        view.update(editor.doc(), editor.frame);
+        view.update(editor.doc(), editor.frame(), None);
         let whole = start.elapsed();
 
         let mut times = vec![];
@@ -32,7 +32,7 @@ fn main() {
             } else {
                 editor.drag(at, false)
             }
-            view.update(editor.doc(), editor.frame);
+            view.update(editor.doc(), editor.frame(), None);
             times.push(start.elapsed());
         }
         let start = Instant::now();

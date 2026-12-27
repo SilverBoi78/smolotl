@@ -6,13 +6,17 @@ mod app;
 mod canvas;
 mod clipboard;
 mod dialogs;
+mod export;
 mod icons;
 mod panels;
+mod playback;
 mod recovery;
 mod settings;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod thumbs;
+mod timeline;
 
 use eframe::egui;
 

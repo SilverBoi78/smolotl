@@ -19,13 +19,14 @@ impl Folders {
 pub struct Preferences {
     pub dark: bool,
     pub grid: bool,
+    pub onion: bool,
     /// Newest first.
     pub recent: Vec<PathBuf>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Preferences { dark: true, grid: false, recent: vec![] }
+        Preferences { dark: true, grid: false, onion: true, recent: vec![] }
     }
 }
 
