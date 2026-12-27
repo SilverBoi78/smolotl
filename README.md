@@ -1,0 +1,50 @@
+# Pixel Art Tool
+
+*Working title.* A calm, open-source pixel-art editor for Linux and Windows, written in Rust. For sprites, animations and other game graphics.
+
+**Early days.** You can draw, save and export single pictures. Layers and animation are next; see [the plan](PLAN.md).
+
+## Run it
+
+With [Rust](https://rustup.rs) installed:
+
+```
+cargo run --release
+```
+
+You can also give it a project or PNG to open: `cargo run --release -- picture.png`
+
+## What works
+
+- Pencil with pixel-perfect lines, eraser, fill, lines, rectangles, ellipses, selection and colour picker
+- Undo for everything that changes the artwork
+- Copy and paste, also with other programs
+- Editable palette
+- Projects, PNG import, and PNG export at 1× or enlarged
+- Automatic backups of unsaved work, offered again after a crash
+- Dark and light themes
+
+All shortcuts are in the menu under *Keyboard and mouse*.
+
+## Project files
+
+A `.pixelart` file is a zip with a readable `manifest.json` and ordinary PNGs. If this program ever disappears, your art will not.
+
+## Code
+
+| Folder | What it does |
+|---|---|
+| `crates/core` | Artwork, tools and undo. Knows nothing about windows or files. |
+| `crates/io` | Reads and writes projects and PNGs. |
+| `crates/app` | The program you see. |
+| `prototypes` | Experiments that are not part of the program. |
+
+Before sending a change: `cargo fmt --all`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
+
+To save pictures of the interface: `PIXEL_SHOTS=some/folder cargo test -p pixel-art-tool shots`
+
+## Licence
+
+The program (`crates/app`) is [GPL-3.0-or-later](LICENSE-GPL). `crates/core` and `crates/io` are [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, so other tools and games can read the files.
+
+The default palette is Sweetie 16 by GrafxKid.

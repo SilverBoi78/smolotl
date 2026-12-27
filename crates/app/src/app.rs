@@ -1,0 +1,429 @@
+use crate::actions::{self, Action};
+use crate::canvas::Canvas;
+use crate::clipboard::Clipboard;
+use crate::dialogs::Dialog;
+use crate::icons::Icons;
+use crate::recovery::Recovery;
+use crate::settings::{Folders, Preferences};
+use crate::theme::{self, Theme};
+use eframe::egui;
+use pixel_core::{Command, Document, Editor, MAX_BRUSH, Tool};
+use pixel_io::EXTENSION;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// What to do once unsaved work is dealt with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Next {
+    New {
+        width: usize,
+        height: usize,
+    },
+    /// Ask which file.
+    ChooseFile,
+    Open(PathBuf),
+    /// Backup number in `Recovery::found`.
+    Recover(usize),
+    Quit,
+}
+
+/// A question for the system's file window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    Open,
+    Save,
+    Export { scale: usize },
+}
+
+/// The question and the chosen file, if any.
+type Answer = (Ask, Option<PathBuf>);
+
+pub struct App {
+    pub editor: Editor,
+    pub tool: Tool,
+    pub canvas: Canvas,
+    pub icons: Icons,
+    pub prefs: Preferences,
+    pub dialog: Option<Dialog>,
+    pub recovery: Recovery,
+    pub clipboard: Clipboard,
+    /// Text of the colour field while it is being edited.
+    pub hex: String,
+    /// The project file, once there is one.
+    pub path: Option<PathBuf>,
+    /// Shown in the title and suggested when saving. No extension.
+    pub name: String,
+    pub notice: Option<(String, Instant)>,
+    /// Waiting for a frame in which the file window can open.
+    pub ask: Option<Ask>,
+    folders: Folders,
+    /// Revision that is on disk.
+    saved: Option<u64>,
+    after_save: Option<Next>,
+    answers: (Sender<Answer>, Receiver<Answer>),
+    asking: bool,
+    title: String,
+    pub quitting: bool,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, folders: Folders, clipboard: Clipboard, file: Option<PathBuf>) -> Self {
+        let prefs = Preferences::load(&folders);
+        theme::apply(ctx, prefs.dark);
+        let mut app = App {
+            editor: Editor::new(Document::new(32, 32)),
+            tool: Tool::Pencil,
+            canvas: Canvas::new(ctx),
+            icons: Icons::load(ctx),
+            prefs,
+            dialog: None,
+            recovery: Recovery::start(&folders.data.join("recovery")),
+            clipboard,
+            hex: String::new(),
+            path: None,
+            name: "Untitled".into(),
+            notice: None,
+            ask: None,
+            folders,
+            saved: Some(0),
+            after_save: None,
+            answers: channel(),
+            asking: false,
+            title: String::new(),
+            quitting: false,
+        };
+        if let Some(file) = file {
+            app.open(&file);
+        }
+        app
+    }
+
+    pub fn theme(&self) -> &'static Theme {
+        theme::theme(self.prefs.dark)
+    }
+
+    pub fn is_unsaved(&self) -> bool {
+        self.saved != Some(self.editor.revision())
+    }
+
+    pub fn change_prefs(&mut self, change: impl FnOnce(&mut Preferences)) {
+        let old = self.prefs.clone();
+        change(&mut self.prefs);
+        if self.prefs != old {
+            self.prefs.save(&self.folders);
+        }
+    }
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now()));
+    }
+
+    fn fail(&mut self, title: &str, text: impl ToString) {
+        self.dialog = Some(Dialog::Message { title: title.into(), text: text.to_string() });
+    }
+
+    // ---- doing things ----
+
+    pub fn act(&mut self, action: Action) {
+        match action {
+            Action::Tool(tool) => self.tool = tool,
+            Action::Smaller => self.editor.settings.size = (self.editor.settings.size - 1).max(1),
+            Action::Bigger => self.editor.settings.size = (self.editor.settings.size + 1).min(MAX_BRUSH),
+            Action::Undo => self.editor.run(Command::Undo),
+            Action::Redo => self.editor.run(Command::Redo),
+            Action::Copy => self.clipboard.copy(self.editor.copy()),
+            Action::Cut => {
+                self.clipboard.copy(self.editor.copy());
+                self.editor.run(Command::Delete);
+            }
+            Action::Paste => match self.clipboard.paste() {
+                Some(clip) => {
+                    self.editor.run(Command::Paste(clip));
+                    self.tool = Tool::Select;
+                }
+                None => self.say("Nothing to paste"),
+            },
+            Action::SelectAll => {
+                self.editor.run(Command::SelectAll);
+                self.tool = Tool::Select;
+            }
+            Action::Escape if self.editor.is_drawing() => self.editor.cancel(),
+            Action::Escape => self.editor.run(Command::Deselect),
+            Action::Delete => self.editor.run(Command::Delete),
+            Action::Nudge(dx, dy) => self.editor.run(Command::Nudge(dx, dy)),
+            Action::New => {
+                self.dialog = Some(Dialog::New { width: self.editor.doc().width, height: self.editor.doc().height })
+            }
+            Action::Open => self.request(Next::ChooseFile),
+            Action::Save => self.save(),
+            Action::SaveAs => self.ask = Some(Ask::Save),
+            Action::Export => self.dialog = Some(Dialog::export(self.editor.doc())),
+            Action::ZoomIn => self.canvas.zoom_step(true, egui::Vec2::ZERO),
+            Action::ZoomOut => self.canvas.zoom_step(false, egui::Vec2::ZERO),
+            Action::Fit => self.canvas.fit(),
+            Action::Grid => self.change_prefs(|p| p.grid = !p.grid),
+            Action::Quit => self.request(Next::Quit),
+        }
+    }
+
+    /// Does something that would lose unsaved work, asking about that first.
+    pub fn request(&mut self, next: Next) {
+        self.editor.release();
+        if self.is_unsaved() { self.dialog = Some(Dialog::Unsaved(next)) } else { self.proceed(next) }
+    }
+
+    pub fn save_then(&mut self, next: Next) {
+        self.after_save = Some(next);
+        self.save();
+    }
+
+    pub fn proceed(&mut self, next: Next) {
+        match next {
+            Next::New { width, height } => self.replace(Document::new(width, height), None, "Untitled".into()),
+            Next::ChooseFile => self.ask = Some(Ask::Open),
+            Next::Open(path) => self.open(&path),
+            Next::Recover(i) => self.recover(i),
+            Next::Quit => self.quitting = true,
+        }
+    }
+
+    fn replace(&mut self, doc: Document, path: Option<PathBuf>, name: String) {
+        self.recovery.clear();
+        let settings = self.editor.settings.clone();
+        self.editor = Editor::new(doc);
+        // Tools stay as they were, but the colour comes from the new palette.
+        self.editor.settings = pixel_core::Settings { color: self.editor.settings.color, ..settings };
+        self.saved = Some(self.editor.revision());
+        (self.path, self.name) = (path, name);
+        self.canvas.fit();
+    }
+
+    // ---- files ----
+
+    pub fn open(&mut self, path: &Path) {
+        // Shortcuts and recent files should keep working from any folder.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        match pixel_io::open(&path) {
+            Ok(doc) => {
+                let is_project = has_extension(&path, EXTENSION);
+                self.replace(doc, is_project.then(|| path.clone()), stem(&path));
+                self.change_prefs(|p| p.add_recent(&path));
+            }
+            Err(e) => {
+                self.change_prefs(|p| p.recent.retain(|r| *r != path));
+                self.fail(&format!("Could not open {}", file_name(&path)), e);
+            }
+        }
+    }
+
+    fn recover(&mut self, i: usize) {
+        if i >= self.recovery.found.len() {
+            return;
+        }
+        let slot = &self.recovery.found[i];
+        match pixel_io::open(&slot.artwork()) {
+            Ok(doc) => {
+                let name = slot.name();
+                self.replace(doc, None, name);
+                self.saved = None;
+                let slot = self.recovery.found.remove(i);
+                self.recovery.adopt(slot, self.editor.revision());
+            }
+            Err(e) => self.fail("Could not open the backup", e),
+        }
+    }
+
+    pub fn save(&mut self) {
+        self.editor.release();
+        match self.path.clone() {
+            Some(path) => self.save_to(&path),
+            None => self.ask = Some(Ask::Save),
+        }
+    }
+
+    pub fn save_to(&mut self, path: &Path) {
+        match pixel_io::save_project(self.editor.doc(), path) {
+            Ok(()) => {
+                self.saved = Some(self.editor.revision());
+                self.recovery.clear();
+                (self.path, self.name) = (Some(path.to_owned()), stem(path));
+                self.change_prefs(|p| p.add_recent(path));
+                self.say(format!("Saved {}", file_name(path)));
+                if let Some(next) = self.after_save.take() {
+                    self.proceed(next);
+                }
+            }
+            Err(e) => {
+                self.after_save = None;
+                self.fail(&format!("Could not save {}", file_name(path)), e);
+            }
+        }
+    }
+
+    fn export_to(&mut self, path: &Path, scale: usize) {
+        let result = pixel_io::export_png(self.editor.doc(), self.editor.frame, scale)
+            .and_then(|png| Ok(pixel_io::write_atomically(path, &png)?));
+        match result {
+            Ok(()) => self.say(format!("Exported {}", file_name(path))),
+            Err(e) => self.fail(&format!("Could not export {}", file_name(path)), e),
+        }
+    }
+
+    /// The file window was closed, with or without a choice.
+    pub fn answer(&mut self, ask: Ask, choice: Option<PathBuf>) {
+        let Some(path) = choice else {
+            self.after_save = None;
+            return;
+        };
+        let extension = match ask {
+            Ask::Open => return self.open(&path),
+            Ask::Save => EXTENSION,
+            Ask::Export { .. } => "png",
+        };
+        let mut full = path.clone();
+        if !has_extension(&path, extension) {
+            full = path.with_file_name(format!("{}.{extension}", file_name(&path)));
+            // The system only asked about replacing the name without extension.
+            if full.exists() {
+                self.after_save = None;
+                return self.fail(
+                    "Nothing was saved",
+                    format!("{} already exists. To replace it, type its full name.", file_name(&full)),
+                );
+            }
+        }
+        match ask {
+            Ask::Export { scale } => self.export_to(&full, scale),
+            _ => self.save_to(&full),
+        }
+    }
+
+    /// Opens the system's file window on its own thread, so ours keeps running.
+    fn show_file_window(&mut self, ask: Ask, ctx: &egui::Context, frame: &eframe::Frame) {
+        let mut window = rfd::FileDialog::new().set_parent(frame);
+        if let Some(folder) = self.path.as_ref().or(self.prefs.recent.first()).and_then(|p| p.parent()) {
+            window = window.set_directory(folder);
+        }
+        window = match ask {
+            Ask::Open => window.add_filter("Artwork", &[EXTENSION, "png"]),
+            Ask::Save => {
+                window.add_filter("Pixel art project", &[EXTENSION]).set_file_name(format!("{}.{EXTENSION}", self.name))
+            }
+            Ask::Export { .. } => window.add_filter("PNG image", &["png"]).set_file_name(format!("{}.png", self.name)),
+        };
+        self.asking = true;
+        let (tx, ctx) = (self.answers.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let choice = if ask == Ask::Open { window.pick_file() } else { window.save_file() };
+            let _ = tx.send((ask, choice));
+            ctx.request_repaint();
+        });
+    }
+
+    // ---- every frame ----
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        // An open menu uses Escape and the arrow keys itself.
+        if self.dialog.is_some() || ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        for action in ctx.input_mut(actions::take_pressed) {
+            // Mid-stroke, only cancelling makes sense.
+            if !self.editor.is_drawing() || action == Action::Escape {
+                self.act(action);
+            }
+        }
+    }
+
+    fn housekeeping(&mut self, ctx: &egui::Context) {
+        while let Ok((ask, choice)) = self.answers.1.try_recv() {
+            self.asking = false;
+            self.answer(ask, choice);
+        }
+        if self.dialog.is_none()
+            && let Some(file) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+        {
+            self.request(Next::Open(file));
+        }
+        if !self.is_unsaved() {
+            self.recovery.clear();
+        } else if !self.editor.is_drawing()
+            && let Some(wait) = self.recovery.keep(self.editor.doc(), self.editor.revision(), &self.name)
+        {
+            ctx.request_repaint_after(wait);
+        }
+        if let Some(problem) = self.recovery.problem() {
+            self.say(format!("Automatic backup is not working: {problem}"));
+        }
+        if let Some((_, since)) = &self.notice {
+            const SHOWN: Duration = Duration::from_secs(6);
+            match SHOWN.checked_sub(since.elapsed()) {
+                Some(left) => ctx.request_repaint_after(left),
+                None => self.notice = None,
+            }
+        }
+        let title = format!("{}{} – {}", self.name, if self.is_unsaved() { "*" } else { "" }, crate::APP_NAME);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request(Next::Quit);
+        }
+        self.housekeeping(&ctx);
+        self.keyboard(&ctx);
+        self.panels(ui);
+        self.show_dialog(&ctx);
+        if let Some(ask) = self.ask.take_if(|_| !self.asking && !cfg!(test)) {
+            self.show_file_window(ask, &ctx, frame);
+        }
+        if self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Text fields still need the usual clipboard keys, which are switched off
+    /// in `main` so that they can act on artwork.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !ctx.text_edit_focused() {
+            return;
+        }
+        for i in 0..input.events.len() {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = input.events[i] else { continue };
+            let event = match key {
+                egui::Key::C if modifiers.command => Some(egui::Event::Copy),
+                egui::Key::X if modifiers.command => Some(egui::Event::Cut),
+                egui::Key::V if modifiers.command => self.clipboard.text().map(egui::Event::Paste),
+                _ => None,
+            };
+            input.events.extend(event);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        // Without a decision about unsaved work, such as at logout, keep the backup.
+        if self.quitting || !self.is_unsaved() {
+            self.recovery.finish();
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension))
+}

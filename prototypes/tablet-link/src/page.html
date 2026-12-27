@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Tablet canvas</title>
+<style>
+  :root { --bg:#1d1e24; --panel:#2a2c35; --line:#0f1014; --text:#e8e6df; --dim:#9a9ca8; --accent:#ffcd75; }
+  * { box-sizing:border-box; border-radius:0; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; overflow:hidden; overscroll-behavior:none; background:var(--bg);
+    color:var(--text); font:16px system-ui,sans-serif; user-select:none; -webkit-user-select:none; }
+  body { display:flex; }
+  #tools { width:136px; padding:8px; background:var(--panel); border-right:4px solid var(--line);
+    display:flex; flex-direction:column; gap:8px; overflow-y:auto; }
+  button { min-height:44px; background:var(--bg); color:var(--text); border:2px solid var(--line); font:inherit; padding:0 4px; }
+  button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  #palette { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; }
+  #palette button { min-height:36px; }
+  #palette button[aria-pressed=true] { border:4px solid var(--text); }
+  #size { text-align:center; align-self:center; }
+  #stage { flex:1; position:relative; min-width:0; }
+  #view { position:absolute; inset:0; width:100%; height:100%; touch-action:none; }
+  #info { position:absolute; left:8px; bottom:8px; color:var(--dim); font-size:13px; pointer-events:none; }
+  #gone { position:absolute; inset:0; display:grid; place-content:center; gap:16px; text-align:center;
+    background:var(--bg); padding:24px; }
+  #gone[hidden] { display:none; }
+</style>
+<div id="tools">
+  <div class="row"><button id="undo">Undo</button><button id="redo">Redo</button></div>
+  <button id="pencil" aria-pressed="true">Pencil</button>
+  <button id="eraser" aria-pressed="false">Eraser</button>
+  <div class="row" style="grid-template-columns:1fr auto 1fr">
+    <button id="smaller" aria-label="Smaller brush">−</button><span id="size">1</span><button id="bigger" aria-label="Bigger brush">+</button>
+  </div>
+  <button id="pressure" aria-pressed="true">Pressure</button>
+  <button id="finger" aria-pressed="false">Draw with finger</button>
+  <div id="palette"></div>
+  <button id="full">Full screen</button>
+</div>
+<div id="stage">
+  <canvas id="view"></canvas>
+  <div id="info"></div>
+  <div id="gone"><span id="why">Connecting…</span><button id="again" hidden>Connect again</button></div>
+</div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const view = $('view'), ctx = view.getContext('2d', { alpha:false, desynchronized:true });
+let W = 0, H = 0, base, shown, sheet, sheetCtx, checker;
+let ws, seq = 0, pending = [], retry = 0;
+let tool = 'pencil', size = 4, color = [0x1a,0x1c,0x2c], pressureOn = true, fingerDraws = false;
+let scale = 4, ox = 0, oy = 0;
+const token = location.hash.slice(1);
+
+// ---- drawing: must match doc.rs ----
+function stamp(img, cx, cy, s, c) {
+  const h = (s - 1) >> 1;
+  for (let y = Math.max(0, cy-h); y < Math.min(H, cy-h+s); y++)
+    for (let x = Math.max(0, cx-h); x < Math.min(W, cx-h+s); x++) {
+      const i = (y*W + x) * 4;
+      if (c) { img.data[i]=c[0]; img.data[i+1]=c[1]; img.data[i+2]=c[2]; img.data[i+3]=255; }
+      else img.data[i]=img.data[i+1]=img.data[i+2]=img.data[i+3]=0;
+    }
+}
+function drawStroke(img, pts, c) {
+  stamp(img, ...pts[0], c);
+  for (let n = 1; n < pts.length; n++) {
+    let [x, y] = pts[n-1]; const [bx, by, s] = pts[n];
+    const dx = Math.abs(bx-x), dy = -Math.abs(by-y), sx = Math.sign(bx-x), sy = Math.sign(by-y);
+    let err = dx + dy;
+    for (;;) {
+      stamp(img, x, y, s, c);
+      if (x === bx && y === by) break;
+      const e2 = 2*err;
+      if (e2 >= dy) { err += dy; x += sx; }
+      if (e2 <= dx) { err += dx; y += sy; }
+    }
+  }
+}
+
+// ---- connection ----
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+function gone(text, canRetry) { $('gone').hidden = false; $('why').textContent = text; $('again').hidden = !canRetry; }
+
+function connect() {
+  if (!token) return gone('Scan the QR code shown on your computer.', false);
+  const sock = ws = new WebSocket(`ws://${location.host}/ws`);
+  sock.binaryType = 'arraybuffer';
+  sock.onopen = () => send({ t:'hello', token });
+  sock.onmessage = e => { if (sock === ws) typeof e.data === 'string' ? onText(JSON.parse(e.data)) : onPatch(e.data); };
+  sock.onclose = e => {
+    if (sock !== ws) return;
+    pen = null;
+    if (e.reason === 'refused') return gone('This code has expired. Scan the new one on your computer.', false);
+    if (e.reason === 'replaced') return gone('Disconnected from the computer, or another tablet took over.', true);
+    gone('Connection lost. Trying again…', false);
+    setTimeout(connect, Math.min(4000, 250 * 2 ** retry++));
+  };
+}
+$('again').onclick = () => { gone('Connecting…', false); connect(); };
+
+function onText(m) {
+  if (m.t === 'pong') { rtts.push(performance.now() - m.ts); return; }
+  if (m.t !== 'welcome') return;
+  const first = !W;
+  W = m.w; H = m.h; seq = 0; pending = []; retry = 0;
+  base = new ImageData(W, H); shown = new ImageData(W, H);
+  sheet = new OffscreenCanvas(W, H); sheetCtx = sheet.getContext('2d');
+  checker = new OffscreenCanvas(W, H); const k = checker.getContext('2d');
+  for (let y = 0; y < H; y += 8) for (let x = 0; x < W; x += 8) {
+    k.fillStyle = (x + y) / 8 % 2 ? '#c4c6cc' : '#d8dade'; k.fillRect(x, y, 8, 8);
+  }
+  if (first) { buildPalette(m.palette); fit(); }
+  $('gone').hidden = true;
+}
+
+function onPatch(buf) {
+  const d = new DataView(buf), ack = d.getUint32(0, true);
+  const [x, y, w, h] = [4, 6, 8, 10].map(o => d.getUint16(o, true));
+  const src = new Uint8Array(buf, 12);
+  for (let r = 0; r < h; r++) base.data.set(src.subarray(r*w*4, (r+1)*w*4), ((y+r)*W + x) * 4);
+  // Confirmed picture, plus our strokes the computer has not confirmed yet.
+  pending = pending.filter(p => p.seq > ack);
+  shown.data.set(base.data);
+  for (const p of pending) drawStroke(shown, p.pts, p.color);
+  redraw();
+}
+
+// ---- view ----
+let queued = false;
+function redraw() { if (!queued) { queued = true; requestAnimationFrame(paint); } }
+function paint() {
+  queued = false;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#1d1e24'; ctx.fillRect(0, 0, view.width, view.height);
+  if (!W) return;
+  sheetCtx.putImageData(shown, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(checker, ox, oy, W*scale, H*scale);
+  ctx.drawImage(sheet, ox, oy, W*scale, H*scale);
+}
+function resize() {
+  const r = $('stage').getBoundingClientRect();
+  view.width = Math.round(r.width * devicePixelRatio); view.height = Math.round(r.height * devicePixelRatio);
+  if (W) fit();
+}
+function fit() {
+  scale = Math.max(1, Math.floor(Math.min(view.width / W, view.height / H) * 0.95));
+  ox = Math.round((view.width - W*scale) / 2); oy = Math.round((view.height - H*scale) / 2);
+  redraw();
+}
+addEventListener('resize', resize);
+
+// ---- input ----
+let pen = null, lastPen = -1e9, fingers = new Map();
+let pMin = 1, pMax = 0, sawPen = false, samples = 0, sampleTime = 0, lastSample = 0, rtts = [];
+const coalesced = 'getCoalescedEvents' in PointerEvent.prototype;
+
+function toPoint(e) {
+  const r = view.getBoundingClientRect(), k = view.width / r.width;
+  let s = size;
+  if (pressureOn && e.pointerType === 'pen') s = 1 + Math.round(e.pressure * (size - 1));
+  return [Math.floor(((e.clientX - r.left)*k - ox)/scale), Math.floor(((e.clientY - r.top)*k - oy)/scale), s];
+}
+function note(e) {
+  if (lastSample && e.timeStamp - lastSample < 100) { samples++; sampleTime += e.timeStamp - lastSample; }
+  lastSample = e.timeStamp;
+  if (e.pointerType === 'pen') { sawPen = true; pMin = Math.min(pMin, e.pressure); pMax = Math.max(pMax, e.pressure); }
+}
+function stroke(pts, begin) {
+  const cmd = { t:'stroke', seq: ++seq, begin, color: pen.color, pts };
+  send(cmd); pending.push(cmd); drawStroke(shown, pts, cmd.color); redraw();
+}
+const draws = e => e.pointerType !== 'touch' || fingerDraws;
+
+view.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (!W || !ws || ws.readyState !== 1) return;
+  if (e.pointerType === 'pen') { lastPen = e.timeStamp; fingers.clear(); }
+  if (draws(e)) {
+    if (pen) return;
+    if (e.pointerType === 'touch' && e.timeStamp - lastPen < 500) return;
+    try { view.setPointerCapture(e.pointerId); } catch {}
+    // Holding the S Pen button, or using a pen's eraser end, erases.
+    const erase = tool === 'eraser' || (e.pointerType === 'pen' && (e.buttons & 34));
+    pen = { id: e.pointerId, color: erase ? null : color, last: toPoint(e) };
+    lastSample = 0; note(e);
+    stroke([pen.last], true);
+  } else if (!pen && e.timeStamp - lastPen > 500) { // otherwise it is probably a palm
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+  }
+});
+view.addEventListener('pointermove', e => {
+  if (e.pointerType === 'pen') { lastPen = e.timeStamp; if (!pen) fingers.clear(); }
+  if (pen && e.pointerId === pen.id) {
+    const all = coalesced ? e.getCoalescedEvents() : [];
+    const pts = [pen.last];
+    for (const s of all.length ? all : [e]) {
+      note(s);
+      const p = toPoint(s), q = pts[pts.length-1];
+      if (p[0] !== q[0] || p[1] !== q[1] || p[2] !== q[2]) pts.push(p);
+    }
+    if (pts.length > 1) { pen.last = pts[pts.length-1]; stroke(pts, false); }
+  } else if (fingers.has(e.pointerId)) {
+    const before = [...fingers.values()].map(p => [...p]);
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+    panZoom(before, [...fingers.values()]);
+  }
+});
+function lift(e) { if (pen && e.pointerId === pen.id) pen = null; fingers.delete(e.pointerId); }
+view.addEventListener('pointerup', lift);
+view.addEventListener('pointercancel', lift);
+addEventListener('contextmenu', e => e.preventDefault());
+
+function panZoom(a, b) {
+  const r = view.getBoundingClientRect(), k = view.width / r.width;
+  const mid = p => [(p[0][0] + p[p.length-1][0])/2, (p[0][1] + p[p.length-1][1])/2];
+  const gap = p => Math.hypot(p[0][0] - p[p.length-1][0], p[0][1] - p[p.length-1][1]);
+  const [ax, ay] = mid(a), [bx, by] = mid(b);
+  let z = a.length > 1 && gap(a) > 0 ? gap(b) / gap(a) : 1;
+  z = Math.min(64, Math.max(1, scale * z)) / scale;
+  ox = (bx - r.left)*k - ((ax - r.left)*k - ox)*z;
+  oy = (by - r.top)*k - ((ay - r.top)*k - oy)*z;
+  scale *= z; redraw();
+}
+
+// ---- controls ----
+const press = (id, on) => $(id).setAttribute('aria-pressed', on);
+function pick(t) { tool = t; press('pencil', t === 'pencil'); press('eraser', t === 'eraser'); }
+function setSize(n) { size = Math.min(16, Math.max(1, n)); $('size').textContent = size; }
+$('pencil').onclick = () => pick('pencil');
+$('eraser').onclick = () => pick('eraser');
+$('smaller').onclick = () => setSize(size - 1);
+$('bigger').onclick = () => setSize(size + 1);
+$('undo').onclick = () => send({ t:'undo', seq: ++seq });
+$('redo').onclick = () => send({ t:'redo', seq: ++seq });
+$('pressure').onclick = () => press('pressure', pressureOn = !pressureOn);
+$('finger').onclick = () => { press('finger', fingerDraws = !fingerDraws); fingers.clear(); };
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+function buildPalette(colors) {
+  colors.forEach((c, i) => {
+    const b = document.createElement('button');
+    b.style.background = `rgb(${c})`; b.setAttribute('aria-label', `Colour ${i + 1}`);
+    b.setAttribute('aria-pressed', i === 0);
+    b.onclick = () => {
+      color = c; pick('pencil');
+      for (const o of $('palette').children) o.setAttribute('aria-pressed', o === b);
+    };
+    $('palette').append(b);
+  });
+  color = colors[0];
+}
+
+// ---- measurements ----
+setInterval(() => send({ t:'ping', ts: performance.now() }), 250);
+setInterval(() => {
+  if (!rtts.length) return;
+  rtts.sort((a, b) => a - b);
+  const s = { t:'stats', pen: sawPen, pressure_min: sawPen ? pMin : 0, pressure_max: pMax,
+    samples_per_sec: sampleTime ? samples / sampleTime * 1000 : 0,
+    rtt_median_ms: rtts[rtts.length >> 1], rtt_worst_ms: rtts[rtts.length-1], coalesced };
+  send(s); rtts = [];
+  $('info').textContent = `${s.rtt_median_ms.toFixed(0)} ms · ${s.samples_per_sec.toFixed(0)} samples/s` +
+    (sawPen ? ` · pressure ${pMin.toFixed(2)}–${pMax.toFixed(2)}` : ' · no pen seen yet');
+}, 2000);
+
+setSize(size); resize(); connect();
+</script>
+</html>

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/io", "crates/app"]
+exclude = ["prototypes"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.92"
+
+[workspace.dependencies]
+pixel-core = { path = "crates/core" }
+pixel-io = { path = "crates/io" }
+
+# Drawing should feel right in debug builds too.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.pixel-core]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
