@@ -2568,6 +2568,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]

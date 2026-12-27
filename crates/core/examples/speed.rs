@@ -8,7 +8,7 @@ fn main() {
     for (side, layers) in [(64, 1), (1024, 20), (4096, 4)] {
         let mut doc = Document::new(side, side);
         for id in 2..=layers {
-            doc.layers.push(Layer { id: LayerId(id), name: String::new(), visible: true, opacity: 200 });
+            doc.layers.push(Layer { opacity: 200, ..Layer::new(LayerId(id), "") });
         }
         let mut editor = Editor::new(doc);
         for id in 1..=layers {

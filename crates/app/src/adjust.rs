@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Button, ColorImage, DragValue, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Ui, Vec2, pos2, vec2,
 };
-use pixel_core::{Clip, Color, Command, Document, MAX_SIZE, Scope};
+use pixel_core::{Clip, Color, Command, Document, MAX_SIZE, Reference, Scope};
 use pixel_io::Grid;
 use std::path::Path;
 
@@ -135,7 +135,7 @@ impl Replace {
     }
 
     pub fn show(&mut self, ui: &mut Ui, app: &App, t: &Theme) {
-        let doc = app.editor.doc();
+        let doc = app.tab.editor.doc();
         ui.heading("Replace colour");
         ui.horizontal(|ui| {
             for (i, name) in ["This colour", "becomes"].into_iter().enumerate() {
@@ -191,9 +191,9 @@ impl Outline {
     }
 
     pub fn show(&mut self, ui: &mut Ui, app: &App, t: &Theme) {
-        let doc = app.editor.doc();
+        let doc = app.tab.editor.doc();
         ui.heading("Add outline");
-        ui.colored_label(t.dim, format!("Around everything on {}.", app.editor.current_layer().name));
+        ui.colored_label(t.dim, format!("Around everything on {}.", app.tab.editor.current_layer().name));
         palette_picker(ui, app, &mut self.color);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.inside, false, "Outside");
@@ -213,7 +213,7 @@ impl Outline {
 
 /// The palette, to choose one colour from.
 pub fn palette_picker(ui: &mut Ui, app: &App, color: &mut Color) {
-    let mut colors = app.editor.doc().palette.clone();
+    let mut colors = app.tab.editor.doc().palette.clone();
     if color.a != 0 && !colors.contains(color) {
         colors.push(*color);
     }
@@ -314,7 +314,7 @@ impl App {
         match pixel_io::cut_sheet(&sheet.clip, sheet.grid, sheet.skip_empty) {
             Ok(doc) => {
                 let n = doc.frames.len();
-                self.replace(doc, None, sheet.name);
+                self.add_tab(doc, None, sheet.name);
                 self.say(format!("Imported {n} frame{}", if n == 1 { "" } else { "s" }));
             }
             Err(e) => {
@@ -334,8 +334,26 @@ impl App {
         }
     }
 
+    pub fn open_reference(&mut self, path: &Path) {
+        match std::fs::read(path).map_err(Into::into).and_then(|bytes| pixel_io::open_picture(&bytes)) {
+            Ok(clip) => self.set_reference(clip),
+            Err(e) => self.fail("Could not open the picture", e),
+        }
+    }
+
+    pub fn set_reference(&mut self, clip: Clip) {
+        if clip.colors.is_empty() {
+            return;
+        }
+        let doc = self.tab.editor.doc();
+        let new = Reference::new(pixel_io::shrink_picture(clip), doc.width, doc.height);
+        self.edit(Command::SetReference(Some(new)));
+        self.tab.placing = true;
+        self.say("Drag the picture to where you want it");
+    }
+
     pub fn save_palette(&mut self, path: &Path) {
-        let bytes = pixel_io::write_palette(&self.editor.doc().palette, path);
+        let bytes = pixel_io::write_palette(&self.tab.editor.doc().palette, path);
         match pixel_io::write_atomically(path, &bytes) {
             Ok(()) => self.say("Palette saved"),
             Err(e) => self.fail("Could not save the palette", e),
@@ -343,9 +361,9 @@ impl App {
     }
 
     pub fn replace_color(&mut self, replace: &Replace) {
-        let before = self.editor.revision();
+        let before = self.tab.editor.revision();
         self.edit(replace.command());
-        if self.editor.revision() == before {
+        if self.tab.editor.revision() == before {
             self.say("Nothing there uses that colour");
         }
     }

@@ -22,7 +22,10 @@ You can also give it a project or PNG to open: `cargo run --release -- picture.p
 - Dithering, gradients, and a shading brush that follows your palette
 - Mirrored drawing, automatic outlines, and brushes made from your own artwork
 - Selecting by rectangle, by hand or by colour, then moving, stretching, turning and flipping
-- Layers with opacity
+- Layers with opacity and blend modes, groups, clipping and merging
+- Drawing, moving and erasing on several frames at once
+- A reference picture (PNG or JPEG) to look at while you draw, never exported
+- Several artworks open in tabs
 - Animation: frames with their own timing, onion skin, playback, named tags, and drawings shared between frames
 - Undo for everything that changes the artwork
 - Copy and paste, also with other programs

@@ -1,6 +1,6 @@
 # Smolotl: plan
 
-Status: feature work before the first release (2026-12-27). Next: layers and animation. The mascot is an axolotl, kept in `assets/mascot.smolotl`. The name is set in `crates/io/src/lib.rs`; the package in `crates/app`, CI, the mascot file, README and MIT licences follow it.
+Status: feature work before the first release (2026-12-27). Next: game features. The mascot is an axolotl, kept in `assets/mascot.smolotl`. The name is set in `crates/io/src/lib.rs`; the package in `crates/app`, CI, the mascot file, README and MIT licences follow it.
 
 ## 1. What we are building
 
@@ -154,8 +154,10 @@ Mirrored drawing; selecting freely and by colour, adding and taking away; stretc
 
 Still to do: use it by hand.
 
-### 4. Layers and animation
-Layer groups, clipping masks and blend modes; editing several frames at once; reference images; several files in tabs.
+### 4. Layers and animation (built)
+Layer groups, clipping masks, merging and nine blend modes; editing several frames at once; reference images; several files in tabs.
+
+Still to do: use it by hand.
 
 ### 5. Game features
 Tilesets and tilemaps, later with edges that join by themselves; palette swaps and indexed colour; hitboxes and pivots, exported with the sheet; `.aseprite` import; command-line export.

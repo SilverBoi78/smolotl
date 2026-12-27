@@ -10,9 +10,9 @@ use std::sync::Arc;
 /// Which artwork a colour replacement touches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// The current layer in the current frame.
+    /// The current layer in the chosen frames.
     Layer,
-    /// All layers of the current frame.
+    /// All layers of the chosen frames.
     Frame,
     /// Every layer and frame.
     Everything,
@@ -35,6 +35,9 @@ impl Document {
             image.for_each_drawn(|p, value| new.set(pt(p.x + dx, p.y + dy), value));
             *image = Arc::new(new);
         }
+        if let Some(r) = &mut self.reference {
+            (r.x, r.y) = (r.x + dx as f32, r.y + dy as f32);
+        }
     }
 
     /// Stretches or shrinks the artwork by repeating or dropping pixels, so no
@@ -46,6 +49,10 @@ impl Document {
         // The old pixel under the middle of each new one.
         let map = |new: usize, old: usize| (0..new).map(|i| ((2 * i + 1) * old / (2 * new)) as i32).collect::<Vec<_>>();
         let (columns, rows) = (map(width, self.width), map(height, self.height));
+        if let Some(r) = &mut self.reference {
+            let (across, down) = (width as f32 / self.width as f32, height as f32 / self.height as f32);
+            (r.x, r.y, r.scale) = (r.x * across, r.y * down, r.scale * across.min(down));
+        }
         (self.width, self.height) = (width, height);
         for image in self.images.values_mut() {
             let mut new = Image::new(width, height);
@@ -85,7 +92,7 @@ impl Document {
         colors
     }
 
-    pub(crate) fn replace_color(&mut self, from: Color, to: Color, scope: Scope, place: (LayerId, FrameId)) {
+    pub(crate) fn replace_color(&mut self, from: Color, to: Color, scope: Scope, places: &[(LayerId, FrameId)]) {
         if from.a == 0 || from == to {
             return;
         }
@@ -95,8 +102,8 @@ impl Document {
             return;
         }
         let chosen = |&(l, f): &(LayerId, FrameId)| match scope {
-            Scope::Layer => (l, f) == place,
-            Scope::Frame => f == place.1,
+            Scope::Layer => places.contains(&(l, f)),
+            Scope::Frame => places.iter().any(|p| p.1 == f),
             Scope::Everything => true,
         };
         let ids: std::collections::BTreeSet<ImageId> =

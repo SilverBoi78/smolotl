@@ -3,7 +3,7 @@ use crate::adjust::{CanvasSize, Outline, Replace, SheetImport, choice};
 use crate::app::{App, Next};
 use crate::export::Export;
 use eframe::egui::{self, DragValue, Key, RichText};
-use pixel_core::{Command, Direction, MAX_SIZE};
+use pixel_core::{Command, Direction, Document, MAX_SIZE};
 
 pub enum Dialog {
     New {
@@ -44,7 +44,7 @@ pub enum Dialog {
 /// What a dialog asks the app to do when it closes.
 enum Outcome {
     Close,
-    Request(Next),
+    New { width: usize, height: usize },
     Save(Next),
     Proceed(Next),
     Export(Export),
@@ -60,8 +60,8 @@ impl App {
     pub fn show_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.dialog.take() else { return };
         let t = self.theme();
-        let name = self.name.clone();
-        let doc = self.editor.doc().clone();
+        let name = self.tab.name.clone();
+        let doc = self.tab.editor.doc().clone();
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20.0);
         let mut modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame);
         if matches!(dialog, Dialog::Search { .. }) {
@@ -99,7 +99,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if main(ui, "Create") {
-                            return Some(Outcome::Request(Next::New { width: *width, height: *height }));
+                            return Some(Outcome::New { width: *width, height: *height });
                         }
                         ui.button("Cancel").clicked().then_some(Outcome::Close)
                     })
@@ -181,10 +181,10 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if main(ui, "Save") {
-                            return Some(Outcome::Save(next.clone()));
+                            return Some(Outcome::Save(*next));
                         }
                         if ui.button("Don't save").clicked() {
-                            return Some(Outcome::Proceed(next.clone()));
+                            return Some(Outcome::Proceed(*next));
                         }
                         ui.button("Cancel").clicked().then_some(Outcome::Close)
                     })
@@ -214,8 +214,11 @@ impl App {
         let outcome = if modal.should_close() { Some(Outcome::Close) } else { modal.inner };
         match outcome {
             None => self.dialog = Some(dialog),
-            Some(Outcome::Close) => {}
-            Some(Outcome::Request(next)) => self.request(next),
+            Some(Outcome::Close) => self.stay(),
+            Some(Outcome::New { width, height }) => {
+                self.add_tab(Document::new(width, height), None, "Untitled".into());
+                self.tab.fresh = true;
+            }
             Some(Outcome::Save(next)) => self.save_then(next),
             Some(Outcome::Proceed(next)) => self.proceed(next),
             Some(Outcome::Export(export)) => self.choose_export_file(export),

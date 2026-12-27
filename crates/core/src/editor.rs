@@ -1,14 +1,16 @@
 use crate::adjust::{Scope, clean_palette};
 use crate::animation::Tag;
 use crate::color::{Color, ColorMode, DEFAULT_PALETTE, MAX_PALETTE, Pixel};
-use crate::composite::flatten_pixel;
-use crate::document::{Document, Frame, FrameId, Layer, LayerId, MAX_SIZE};
+use crate::composite::Picture;
+use crate::document::{Document, Frame, FrameId, Layer, LayerId, MAX_SIZE, Reference};
 use crate::floating::Floating;
 use crate::geometry::{Point, Rect, pt};
+use crate::image::Image;
+use crate::layers::{Blend, Place};
 use crate::paint::{self, Density};
 use crate::raster;
 use crate::selection::Selection;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 const MAX_UNDO: usize = 1000;
@@ -128,7 +130,7 @@ pub struct Settings {
 }
 
 /// Copied pixels. Holds colours, so it can go to any document or program.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clip {
     pub width: usize,
     pub height: usize,
@@ -158,7 +160,7 @@ pub enum Command {
         color: Color,
         inside: bool,
         corners: bool,
-        /// In all frames of the layer.
+        /// In all frames of the layer, not just the chosen ones.
         everywhere: bool,
     },
     /// Swaps one exact colour for another in the artwork, and in the palette
@@ -192,22 +194,47 @@ pub enum Command {
     DuplicateLayer,
     /// The last layer stays.
     RemoveLayer,
-    /// Moves the current layer to a position, counted from the bottom.
-    MoveLayer(usize),
+    /// Moves the current layer to a position, counted from the bottom without
+    /// the layers that move, and into or out of a group. Impossible moves are
+    /// ignored.
+    MoveLayer {
+        to: usize,
+        parent: Option<LayerId>,
+    },
+    /// One place up or down, within the same group.
+    StepLayer {
+        up: bool,
+    },
+    /// Puts the current layer into a new group.
+    GroupLayer,
+    /// Dissolves the current group, or the one around the current layer.
+    Ungroup,
+    /// Joins the current layer with the one below, in every frame.
+    MergeDown,
+    /// Makes the current group one layer.
+    MergeGroup,
     RenameLayer(String),
     ShowLayer(LayerId, bool),
     SetOpacity(u8),
+    SetBlend(Blend),
+    SetClip(bool),
+    SetReference(Option<Reference>),
 
-    /// Adds a frame after the current one, empty or with the same artwork.
+    /// Adds an empty frame after the current one, or copies of the chosen ones.
     AddFrame {
         copy: bool,
     },
-    /// The last frame stays.
+    /// Removes the chosen frames. The last frame stays.
     RemoveFrame,
+    /// Moves the chosen frames to a position, counted without them.
     MoveFrame(usize),
+    /// Swaps the order of the chosen frames.
+    ReverseFrames,
+    /// For the chosen frames.
     SetDuration(u32),
     SetAllDurations(u32),
-    /// Shows the previous frame's artwork of this layer; edits then change both.
+    /// Shows the previous frame's artwork of this layer; edits then change
+    /// both. With several frames chosen, all show the first one's.
     ShareCel,
     UnshareCel,
     /// Replaces a tag, or adds one.
@@ -232,9 +259,6 @@ struct State {
     selection: Option<Selection>,
     floating: Option<Floating>,
 }
-
-/// Layer and frame being edited.
-type Place = (LayerId, FrameId);
 
 /// One entry of the undo or redo list.
 struct Step {
@@ -280,10 +304,22 @@ enum Ink {
     },
 }
 
+/// A gesture as it came in, to repeat it on other frames.
+struct Input {
+    tool: Tool,
+    at: Point,
+    held: Held,
+    drags: Vec<(Point, bool)>,
+    last_point: Option<Point>,
+}
+
 pub struct Editor {
     pub settings: Settings,
     layer: LayerId,
     frame: FrameId,
+    /// Frames that edits reach. Always includes `frame`.
+    chosen: BTreeSet<FrameId>,
+    input: Option<Input>,
     state: State,
     undo: Vec<Step>,
     redo: Vec<Step>,
@@ -325,6 +361,8 @@ impl Editor {
             },
             layer: doc.layers[0].id,
             frame: doc.frames[0].id,
+            chosen: [doc.frames[0].id].into(),
+            input: None,
             state: State { doc, revision: 0, selection: None, floating: None },
             undo: vec![],
             redo: vec![],
@@ -353,7 +391,7 @@ impl Editor {
 
     /// Position of the current layer, counted from the bottom.
     pub fn layer_index(&self) -> usize {
-        self.state.doc.layers.iter().position(|l| l.id == self.layer).expect("the current layer exists")
+        self.state.doc.layer_index(self.layer).expect("the current layer exists")
     }
 
     pub fn frame_index(&self) -> usize {
@@ -369,7 +407,77 @@ impl Editor {
     pub fn go_to_frame(&mut self, frame: FrameId) {
         if self.state.doc.frame_index(frame).is_some() {
             self.go_to((self.layer, frame));
+            self.choose([frame].into());
         }
+    }
+
+    /// Frames that edits reach, in playing order. Just the current one, unless
+    /// others were chosen too.
+    pub fn chosen_frames(&self) -> impl Iterator<Item = FrameId> + '_ {
+        self.state.doc.frames.iter().map(|f| f.id).filter(|id| self.chosen.contains(id))
+    }
+
+    /// Chooses every frame from the current one to this one.
+    pub fn choose_through(&mut self, frame: FrameId) {
+        if let Some(to) = self.state.doc.frame_index(frame) {
+            let from = self.frame_index();
+            let frames = &self.state.doc.frames[from.min(to)..=from.max(to)];
+            self.choose(frames.iter().map(|f| f.id).collect());
+        }
+    }
+
+    /// Adds one frame to the chosen ones, or takes it away.
+    pub fn choose_toggle(&mut self, frame: FrameId) {
+        if self.state.doc.frame_index(frame).is_none() {
+            return;
+        }
+        let mut chosen = self.chosen.clone();
+        if !chosen.remove(&frame) {
+            chosen.insert(frame);
+        }
+        if let Some(&other) = chosen.iter().next().filter(|_| frame == self.frame) {
+            self.go_to((self.layer, other));
+        }
+        chosen.insert(self.frame);
+        self.choose(chosen);
+    }
+
+    fn choose(&mut self, frames: BTreeSet<FrameId>) {
+        if frames != self.chosen {
+            self.release();
+            self.drop_floating();
+            self.chosen = frames;
+        }
+    }
+
+    /// After a change to the frames, forgets chosen ones that are gone.
+    fn check_chosen(&mut self) {
+        self.chosen.retain(|f| self.state.doc.frame_index(*f).is_some());
+        if !self.chosen.contains(&self.frame) {
+            self.chosen = [self.frame].into();
+        }
+    }
+
+    /// The drawings that edits reach: this layer, or every visible one in this
+    /// group, in each chosen frame. Never the same drawing twice.
+    fn targets(&self) -> Vec<Place> {
+        let doc = &self.state.doc;
+        let layers = doc.drawable_in(self.layer_index(), false);
+        let others = self.chosen_frames().filter(|f| *f != self.frame);
+        let frames = std::iter::once(self.frame).chain(others);
+        let mut seen = BTreeSet::new();
+        let all = frames.flat_map(|f| layers.iter().map(move |&l| (l, f)));
+        all.filter(|place| doc.cels.get(place).is_none_or(|&image| seen.insert(image))).collect()
+    }
+
+    /// Does something to each drawing that edits reach, as if it were current.
+    fn on_targets(&mut self, mut edit: impl FnMut(&mut Self)) {
+        let here = (self.layer, self.frame);
+        for place in self.targets() {
+            (self.layer, self.frame) = place;
+            edit(self);
+        }
+        (self.layer, self.frame) = here;
     }
 
     fn go_to(&mut self, place: Place) {
@@ -378,6 +486,7 @@ impl Editor {
             self.drop_floating();
             self.last_point = None;
             (self.layer, self.frame) = place;
+            self.check_chosen();
         }
     }
 
@@ -421,31 +530,44 @@ impl Editor {
         self.release();
         self.live = false;
         let held = held.into();
+        let draws = matches!(tool, Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Shape);
+        if draws && self.current_layer().group {
+            return; // There is nothing to draw on.
+        }
+        self.input = draws.then_some(Input { tool, at, held, drags: vec![], last_point: self.last_point });
         let origin = self.state.clone();
-        let gesture = match tool {
+        match self.start(tool, at, held, &origin) {
+            Some(gesture) => self.gesture = Some((gesture, origin)),
+            None => self.finish(origin),
+        }
+    }
+
+    /// Begins a gesture. Nothing comes back if it is already over.
+    fn start(&mut self, tool: Tool, at: Point, held: Held, origin: &State) -> Option<Gesture> {
+        Some(match tool {
             Tool::Pencil | Tool::Eraser => {
                 self.drop_floating();
                 let mut stroke = self.new_stroke(tool, at, held);
                 let from = self.last_point.filter(|_| held.shift).unwrap_or(at);
                 (stroke.last, stroke.touched) = (from, from);
-                self.stamp(&mut stroke, from, &origin);
+                self.stamp(&mut stroke, from, origin);
                 stroke.trail = stroke.trail.map(|_| (None, from));
-                self.stroke_to(&mut stroke, at, &origin);
+                self.stroke_to(&mut stroke, at, origin);
                 Gesture::Freehand(stroke)
             }
             Tool::Fill => {
                 self.drop_floating();
                 if self.settings.fill != FillStyle::Gradient {
                     self.fill(at);
-                    return self.commit(origin, (self.layer, self.frame));
+                    return None;
                 }
-                let Some(area) = self.fill_area(&[at]) else { return self.commit(origin, (self.layer, self.frame)) };
-                self.draw_gradient(at, at, &area, &origin);
+                let area = self.fill_area(&[at])?;
+                self.draw_gradient(at, at, &area, origin);
                 Gesture::Gradient { start: at, area }
             }
             Tool::Shape => {
                 self.drop_floating();
-                self.draw_shape(at, at, &origin);
+                self.draw_shape(at, at, origin);
                 Gesture::Shape { start: at }
             }
             Tool::Select => {
@@ -471,7 +593,7 @@ impl Editor {
                         SelectKind::SameColor => {
                             let new = self.same_color(at);
                             self.state.selection = joined(old, new, combine);
-                            return self.commit(origin, (self.layer, self.frame));
+                            return None;
                         }
                     }
                 }
@@ -480,19 +602,26 @@ impl Editor {
                 self.pick(at);
                 Gesture::Pick
             }
-        };
-        self.gesture = Some((gesture, origin));
+        })
     }
 
     pub fn drag(&mut self, at: Point, constrain: bool) {
         let Some((mut gesture, origin)) = self.gesture.take() else { return };
-        match &mut gesture {
-            Gesture::Freehand(stroke) => self.stroke_to(stroke, at, &origin),
+        if let Some(input) = &mut self.input {
+            input.drags.push((at, constrain));
+        }
+        self.follow(&mut gesture, at, constrain, &origin);
+        self.gesture = Some((gesture, origin));
+    }
+
+    fn follow(&mut self, gesture: &mut Gesture, at: Point, constrain: bool, origin: &State) {
+        match gesture {
+            Gesture::Freehand(stroke) => self.stroke_to(stroke, at, origin),
             Gesture::Shape { start } => {
                 let end = if constrain { self.regular(*start, at) } else { at };
-                self.draw_shape(*start, end, &origin);
+                self.draw_shape(*start, end, origin);
             }
-            Gesture::Gradient { start, area } => self.draw_gradient(*start, at, area, &origin),
+            Gesture::Gradient { start, area } => self.draw_gradient(*start, at, area, origin),
             Gesture::NewSelection { start, moved, old, combine } => {
                 *moved |= at != *start;
                 let new = moved.then(|| Rect::spanning(*start, at)).and_then(|r| r.intersect(self.state.doc.bounds()));
@@ -513,7 +642,6 @@ impl Editor {
             Gesture::Transform => {}
             Gesture::Pick => self.pick(at),
         }
-        self.gesture = Some((gesture, origin));
     }
 
     pub fn release(&mut self) {
@@ -531,7 +659,30 @@ impl Editor {
             }
             _ => {}
         }
-        self.commit(origin, (self.layer, self.frame));
+        self.finish(origin);
+    }
+
+    /// Repeats a finished gesture on the other chosen frames, and records it all.
+    fn finish(&mut self, origin: State) {
+        let here = (self.layer, self.frame);
+        if let Some(input) = self.input.take() {
+            let last_point = self.last_point;
+            for place in self.targets().into_iter().skip(1) {
+                (self.layer, self.frame) = place;
+                self.last_point = input.last_point;
+                let before = self.state.clone();
+                let Some(mut gesture) = self.start(input.tool, input.at, input.held, &before) else { continue };
+                // Shapes only depend on where the pointer ended up.
+                let whole_path = matches!(gesture, Gesture::Freehand(_));
+                let skipped = if whole_path { 0 } else { input.drags.len().saturating_sub(1) };
+                for &(at, constrain) in &input.drags[skipped..] {
+                    self.follow(&mut gesture, at, constrain, &before);
+                }
+            }
+            self.last_point = last_point;
+        }
+        (self.layer, self.frame) = here;
+        self.commit(origin, here);
     }
 
     /// Starts stretching or turning the selection. `set_transform` follows,
@@ -539,6 +690,7 @@ impl Editor {
     pub fn begin_transform(&mut self, turning: bool) -> Option<(Rect, f32)> {
         self.release();
         self.live = false;
+        self.input = None;
         self.state.selection.as_ref()?;
         let origin = self.state.clone();
         let mut floating = self.lift();
@@ -636,9 +788,8 @@ impl Editor {
                     self.state.selection = None;
                 }
                 None => {
-                    for p in self.selected_area().points() {
-                        self.plot(p, Pixel::CLEAR);
-                    }
+                    let area = self.selected_area();
+                    self.on_targets(|e| area.points().for_each(|p| e.plot(p, Pixel::CLEAR)));
                 }
             },
             Command::Nudge(dx, dy) => {
@@ -665,8 +816,11 @@ impl Editor {
             Command::Transform(t) => self.transform(t),
             Command::ReplaceColor { from, to, scope, palette } => {
                 self.drop_floating();
+                let mut places = vec![];
+                let layers = self.state.doc.drawable_in(self.layer_index(), true);
+                self.chosen_frames().for_each(|f| places.extend(layers.iter().map(|&l| (l, f))));
                 let doc = &mut self.state.doc;
-                doc.replace_color(from, to, scope, place);
+                doc.replace_color(from, to, scope, &places);
                 if palette && doc.mode == ColorMode::Rgba {
                     let new = doc.palette.iter().map(|&c| if c == from { to } else { c });
                     doc.palette = clean_palette(new.collect());
@@ -696,6 +850,7 @@ impl Editor {
                 self.arrange(other);
             }
         }
+        self.check_chosen();
         self.commit(origin, place);
     }
 
@@ -710,94 +865,110 @@ impl Editor {
     /// Commands that change layers, frames and tags rather than pixels.
     fn arrange(&mut self, command: Command) {
         let (l, f) = (self.layer_index(), self.frame_index());
-        let (layer, frame) = (self.layer, self.frame);
+        let chosen: Vec<usize> = self.chosen_frames().filter_map(|id| self.state.doc.frame_index(id)).collect();
+        let (first, last) = (chosen[0], chosen[chosen.len() - 1]);
         let doc = &mut self.state.doc;
         match command {
-            Command::AddLayer | Command::DuplicateLayer => {
-                let id = LayerId(doc.layers.iter().map(|l| l.id.0).max().unwrap_or(0) + 1);
-                let new = if matches!(command, Command::DuplicateLayer) {
-                    for f in doc.frames.clone() {
-                        doc.copy_cel((layer, f.id), (id, f.id));
-                    }
-                    Layer { id, name: format!("{} copy", doc.layers[l].name), ..doc.layers[l].clone() }
-                } else {
-                    Layer { id, name: format!("Layer {}", id.0), visible: true, opacity: 255 }
-                };
-                doc.layers.insert(l + 1, new);
-                self.layer = id;
+            Command::AddLayer => self.layer = doc.add_layer(l),
+            Command::DuplicateLayer => self.layer = doc.duplicate_layer(l),
+            Command::RemoveLayer => self.layer = doc.remove_layer(l).unwrap_or(self.layer),
+            Command::MoveLayer { to, parent } => doc.move_layer(l, to, parent),
+            Command::StepLayer { up } => doc.step_layer(l, up),
+            Command::GroupLayer => doc.group_layer(l),
+            Command::Ungroup if doc.layers[l].group => self.layer = doc.ungroup(l),
+            Command::Ungroup => {
+                if let Some(group) = doc.layers[l].parent.and_then(|p| doc.layer_index(p)) {
+                    doc.ungroup(group);
+                }
             }
-            Command::RemoveLayer if doc.layers.len() > 1 => {
-                doc.layers.remove(l);
-                self.layer = doc.layers[l.saturating_sub(1)].id;
-                doc.tidy();
+            Command::MergeDown => {
+                if let Some(below) = doc.merge_target(l) {
+                    self.layer = doc.merge_layers(l, Some(below));
+                }
             }
-            Command::MoveLayer(to) => {
-                let moved = doc.layers.remove(l);
-                doc.layers.insert(to.min(doc.layers.len()), moved);
-            }
+            Command::MergeGroup if doc.layers[l].group => self.layer = doc.merge_layers(l, None),
             Command::RenameLayer(name) => doc.layers[l].name = name,
             Command::ShowLayer(id, visible) => {
                 doc.layers.iter_mut().filter(|l| l.id == id).for_each(|l| l.visible = visible);
             }
             Command::SetOpacity(opacity) => doc.layers[l].opacity = opacity,
+            Command::SetBlend(blend) => doc.layers[l].blend = blend,
+            Command::SetClip(clip) => doc.layers[l].clip = clip,
+            Command::SetReference(reference) => doc.reference = reference,
 
             Command::AddFrame { copy } => {
-                let id = FrameId(doc.frames.iter().map(|f| f.id.0).max().unwrap_or(0) + 1);
-                if copy {
-                    for l in doc.layers.clone() {
-                        doc.copy_cel((l.id, frame), (l.id, id));
+                let (from, at) = if copy { (chosen, last) } else { (vec![f], f) };
+                let next = doc.frames.iter().map(|f| f.id.0).max().unwrap_or(0) + 1;
+                let mut new = vec![];
+                for (n, i) in from.into_iter().enumerate() {
+                    let old = doc.frames[i].clone();
+                    let id = FrameId(next + n as u32);
+                    if copy {
+                        for l in doc.layers.clone() {
+                            doc.copy_cel((l.id, old.id), (l.id, id));
+                        }
                     }
+                    if old.id == self.frame {
+                        self.frame = id;
+                    }
+                    new.push(Frame { id, ..old });
                 }
                 // A tag that ends here grows, so drawing on in `walk` stays in `walk`.
                 for i in 0..doc.tags.len() {
                     let (a, b) = doc.tag_range(&doc.tags[i]);
-                    if b == f && a < b {
-                        (doc.tags[i].from, doc.tags[i].to) = (doc.frames[a].id, id);
+                    if b == at && a < b {
+                        (doc.tags[i].from, doc.tags[i].to) = (doc.frames[a].id, new[new.len() - 1].id);
                     }
                 }
-                doc.frames.insert(f + 1, Frame { id, ..doc.frames[f].clone() });
-                self.frame = id;
+                self.chosen = new.iter().map(|f| f.id).collect();
+                doc.frames.splice(at + 1..at + 1, new);
             }
-            Command::RemoveFrame if doc.frames.len() > 1 => {
-                let ranges: Vec<_> = doc.tags.iter().map(|t| doc.tag_range(t)).collect();
-                let old = doc.frames.clone();
-                doc.frames.remove(f);
-                let mut kept = vec![];
-                for (mut tag, (mut a, mut b)) in std::mem::take(&mut doc.tags).into_iter().zip(ranges) {
-                    if a == f && b == f {
-                        continue;
-                    }
-                    if a == f {
-                        a += 1;
-                    } else if b == f {
-                        b -= 1;
-                    }
-                    (tag.from, tag.to) = (old[a].id, old[b].id);
-                    kept.push(tag);
-                }
-                doc.tags = kept;
-                self.frame = doc.frames[f.min(doc.frames.len() - 1)].id;
+            Command::RemoveFrame => {
+                let spared = usize::from(chosen.len() == doc.frames.len());
+                // From the end, so that the positions of the others stay.
+                chosen[spared..].iter().rev().for_each(|&i| doc.remove_frame(i));
                 doc.tidy();
+                if doc.frame_index(self.frame).is_none() {
+                    self.frame = doc.frames[first.min(doc.frames.len() - 1)].id;
+                }
             }
             Command::MoveFrame(to) => {
-                let moved = doc.frames.remove(f);
-                doc.frames.insert(to.min(doc.frames.len()), moved);
+                let moved: Vec<Frame> = chosen.iter().rev().map(|&i| doc.frames.remove(i)).collect();
+                let to = to.min(doc.frames.len());
+                doc.frames.splice(to..to, moved.into_iter().rev());
             }
-            Command::SetDuration(ms) => doc.frames[f].duration_ms = ms.max(1),
+            Command::ReverseFrames => {
+                let old = doc.frames.clone();
+                for (&to, &from) in chosen.iter().zip(chosen.iter().rev()) {
+                    doc.frames[to] = old[from].clone();
+                }
+            }
+            Command::SetDuration(ms) => chosen.iter().for_each(|&i| doc.frames[i].duration_ms = ms.max(1)),
             Command::SetAllDurations(ms) => doc.frames.iter_mut().for_each(|f| f.duration_ms = ms.max(1)),
-            Command::ShareCel if f > 0 => {
-                match doc.cels.get(&(layer, doc.frames[f - 1].id)).copied() {
-                    Some(image) => doc.cels.insert((layer, frame), image),
-                    // Nothing to show there, but later drawings should appear in both.
-                    None => {
-                        let previous = doc.frames[f - 1].id;
-                        doc.image_mut(layer, previous);
-                        doc.cels.insert((layer, frame), doc.cels[&(layer, previous)])
+            Command::ShareCel if chosen.len() > 1 || f > 0 => {
+                let source = doc.frames[if chosen.len() > 1 { first } else { f - 1 }].id;
+                for layer in doc.drawable_in(l, true) {
+                    if !doc.cels.contains_key(&(layer, source)) {
+                        // Nothing to show there, but later drawings should appear in all.
+                        doc.image_mut(layer, source);
                     }
-                };
+                    let image = doc.cels[&(layer, source)];
+                    for &i in &chosen {
+                        doc.cels.insert((layer, doc.frames[i].id), image);
+                    }
+                }
                 doc.tidy();
             }
-            Command::UnshareCel if doc.is_shared(layer, frame) => doc.copy_cel((layer, frame), (layer, frame)),
+            Command::UnshareCel => {
+                for layer in doc.drawable_in(l, true) {
+                    for &i in &chosen {
+                        let place = (layer, doc.frames[i].id);
+                        if doc.is_shared(place.0, place.1) {
+                            doc.copy_cel(place, place);
+                        }
+                    }
+                }
+            }
             Command::SetTag(i, tag) => match i.and_then(|i| doc.tags.get_mut(i)) {
                 Some(old) => *old = tag,
                 None => doc.tags.push(tag),
@@ -812,15 +983,17 @@ impl Editor {
     /// The selected pixels, or the whole layer without a selection.
     pub fn copy(&self) -> Clip {
         let doc = &self.state.doc;
-        let decode = |p: Pixel| p.decode(doc.mode, &doc.palette);
         let area = self.selected_area();
-        let colors = match &self.state.floating {
-            Some(f) => f.shown.pixels.iter().map(|&p| decode(p)).collect(),
+        let here = (self.layer, self.frame);
+        let floating = self.state.floating.as_ref();
+        // Lifted pixels may reach past the edges of the canvas.
+        let lifted = floating.and_then(|f| f.places.iter().position(|p| *p == here).map(|i| &f.shown.sheets[i]));
+        let colors = match lifted {
+            Some(pixels) => pixels.iter().map(|p| p.decode(doc.mode, &doc.palette)).collect(),
             None => {
-                let image = doc.image(self.layer, self.frame);
+                let picture = Picture::of_layer(doc, self.frame, self.layer);
                 let chosen = |p: &Point| self.state.selection.as_ref().is_none_or(|s| s.contains(*p));
-                let decode = |p: Point| image.map_or(Color::CLEAR, |i| decode(i.get(p)));
-                area.points().map(|p| if chosen(&p) { decode(p) } else { Color::CLEAR }).collect()
+                area.points().map(|p| if chosen(&p) { picture.at(p) } else { Color::CLEAR }).collect()
             }
         };
         Clip { width: area.w as usize, height: area.h as usize, colors }
@@ -833,6 +1006,7 @@ impl Editor {
             (self.layer, self.frame) = if back { step.before } else { step.after };
             to.push(step);
             self.last_point = None;
+            self.check_chosen();
         }
     }
 
@@ -1080,20 +1254,27 @@ impl Editor {
         if !doc.contains(at) {
             return None;
         }
-        let image = doc.image(self.layer, self.frame).map(|i| &**i);
+        // A group has no drawing of its own, so take what it looks like.
+        let look = self.current_layer().group.then(|| {
+            let colors = Picture::of_layer(doc, self.frame, self.layer).colors();
+            let pixels: Vec<Pixel> = colors.into_iter().map(|c| Pixel::encode(c, ColorMode::Rgba, &[])).collect();
+            Image::from_pixels(doc.width, doc.height, &pixels)
+        });
+        let image = look.as_ref().or(doc.image(self.layer, self.frame).map(|i| &**i));
         let found = paint::same_value(image, doc.bounds(), |_| true, at, self.settings.fill_connected, false);
         Selection::from_fn(doc.bounds(), |p| found[(p.y * doc.width as i32 + p.x) as usize])
     }
 
     fn outline(&mut self, color: Color, inside: bool, corners: bool, everywhere: bool) {
         let pixel = self.encode(color);
+        let layers = self.state.doc.drawable_in(self.layer_index(), false);
         let doc = &mut self.state.doc;
         let near: Vec<(i32, i32)> = (-1..=1)
             .flat_map(|y| (-1..=1).map(move |x| (x, y)))
             .filter(|&(x, y)| (x, y) != (0, 0) && (corners || x == 0 || y == 0))
             .collect();
         // Frames that share a drawing get one outline, not several.
-        let cels = doc.cels.iter().filter(|((l, f), _)| *l == self.layer && (everywhere || *f == self.frame));
+        let cels = doc.cels.iter().filter(|((l, f), _)| layers.contains(l) && (everywhere || self.chosen.contains(f)));
         let images: std::collections::BTreeSet<_> = cels.map(|(_, &id)| id).collect();
         for id in images {
             let image = doc.images.get_mut(&id).expect("cels name existing images");
@@ -1115,8 +1296,12 @@ impl Editor {
     }
 
     fn pick(&mut self, at: Point) {
-        let c = flatten_pixel(&self.state.doc, self.frame, self.wrapped(at));
-        if c.a != 0 {
+        let (doc, at) = (&self.state.doc, self.wrapped(at));
+        let art = Picture::of_frame(doc, self.frame).at(at);
+        let behind = doc.reference.as_ref().map_or(Color::CLEAR, |r| r.color_at(at));
+        let in_front = doc.reference.as_ref().is_some_and(|r| r.front);
+        let seen = if in_front { [behind, art] } else { [art, behind] };
+        if let Some(c) = seen.into_iter().find(|c| c.a != 0) {
             self.settings.color = c;
         }
     }
@@ -1148,15 +1333,19 @@ impl Editor {
         }
         let doc = &self.state.doc;
         let area = self.state.selection.clone().unwrap_or(doc.bounds().into());
-        let image = doc.image(self.layer, self.frame);
-        let value = |p: Point| image.filter(|_| area.contains(p)).map_or(Pixel::CLEAR, |i| i.get(p));
-        let pixels = area.bounds().points().map(value).collect();
+        let places = self.targets();
         let mut base = doc.clone();
-        if image.is_some() {
-            let under = base.image_mut(self.layer, self.frame);
-            area.points().for_each(|p| under.set(p, Pixel::CLEAR));
+        let mut sheets = vec![];
+        for &(layer, frame) in &places {
+            let image = doc.image(layer, frame);
+            let value = |p: Point| image.filter(|_| area.contains(p)).map_or(Pixel::CLEAR, |i| i.get(p));
+            sheets.push(area.bounds().points().map(value).collect());
+            if image.is_some() {
+                let under = base.image_mut(layer, frame);
+                area.points().for_each(|p| under.set(p, Pixel::CLEAR));
+            }
         }
-        Floating::new(Arc::new(base), area, pixels)
+        Floating::new(Arc::new(base), places.into(), area, sheets)
     }
 
     fn transform(&mut self, transform: Transform) {
@@ -1175,7 +1364,8 @@ impl Editor {
             (y * w + x) as usize
         };
         let places = || Rect::new(0, 0, new_w, new_h).points().map(source);
-        let pixels = places().map(|i| shown.pixels[i]).collect();
+        let turned = |pixels: &Vec<Pixel>| places().map(|i| pixels[i]).collect();
+        let sheets = shown.sheets.iter().map(turned).collect();
         let mask = shown.area.mask().map(|m| places().map(|i| m[i]).collect());
         // Turns about the middle. Rounding the same way for both shapes brings
         // four quarter turns back to where they started.
@@ -1185,7 +1375,7 @@ impl Editor {
             new_w,
             new_h,
         );
-        self.place(Floating::new(old.base.clone(), Selection::new(to, mask), pixels));
+        self.place(Floating::new(old.base.clone(), old.places.clone(), Selection::new(to, mask), sheets));
         if whole_layer {
             (self.state.floating, self.state.selection) = (None, None);
         }
@@ -1194,9 +1384,11 @@ impl Editor {
     fn place(&mut self, floating: Floating) {
         self.state.doc = (*floating.base).clone();
         let shown = &floating.shown;
-        for (to, &p) in shown.area.bounds().points().zip(&shown.pixels).filter(|(_, p)| **p != Pixel::CLEAR) {
-            if self.state.doc.contains(to) {
-                self.state.doc.image_mut(self.layer, self.frame).set(to, p);
+        for (&(layer, frame), pixels) in floating.places.iter().zip(&shown.sheets) {
+            for (to, &p) in shown.area.bounds().points().zip(pixels).filter(|(_, p)| **p != Pixel::CLEAR) {
+                if self.state.doc.contains(to) {
+                    self.state.doc.image_mut(layer, frame).set(to, p);
+                }
             }
         }
         self.state.selection = Some(shown.area.clone());
@@ -1211,10 +1403,17 @@ impl Editor {
         let (w, h) = (clip.width as i32, clip.height as i32);
         let area = self.canvas_selection().unwrap_or(self.selected_area());
         self.drop_floating();
+        // A group cannot hold pixels itself, so they go on its top layer.
+        match self.state.doc.drawable_in(self.layer_index(), false).first() {
+            Some(&layer) => self.layer = layer,
+            None => return,
+        }
         // Big clips start at the corner, so nothing is cut off on both sides.
         let at = Rect::new(area.x + ((area.w - w) / 2).max(0), area.y + ((area.h - h) / 2).max(0), w, h);
-        let pixels = clip.colors.iter().map(|&c| self.encode(c)).collect();
-        self.place(Floating::new(Arc::new(self.state.doc.clone()), at.into(), pixels));
+        let pixels: Vec<Pixel> = clip.colors.iter().map(|&c| self.encode(c)).collect();
+        let places = self.targets();
+        let sheets = vec![pixels; places.len()];
+        self.place(Floating::new(Arc::new(self.state.doc.clone()), places.into(), at.into(), sheets));
     }
 }
 
@@ -1231,7 +1430,7 @@ fn joined(old: Option<Selection>, new: Option<Selection>, combine: Combine) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::composite::flatten;
+    use crate::composite::{flatten, flatten_pixel};
 
     const RED: Color = Color::rgb(255, 0, 0);
     const BLUE: Color = Color::rgb(0, 0, 255);
@@ -1557,7 +1756,7 @@ mod tests {
         stroke(&mut e, Tool::Eraser, &[(0, 0)]);
         assert_eq!(show(&e), "R", "the copy is separate");
         e.run(Command::RenameLayer("Top".into()));
-        e.run(Command::MoveLayer(0));
+        e.run(Command::MoveLayer { to: 0, parent: None });
         assert_eq!((names(&e).as_str(), e.layer_index()), ("Top,Layer 1", 0));
         e.run(Command::AddLayer);
         assert_eq!(names(&e), "Top,Layer 3,Layer 1");
@@ -1843,6 +2042,181 @@ mod tests {
         assert_eq!(show(&e), ".....\n.BBB.\n.BRB.\n.BBB.\n.....");
     }
 
+    fn any_group(e: &Editor, n: usize) -> Option<LayerId> {
+        e.doc().layers.iter().filter(|l| l.group).nth(n).map(|l| l.id)
+    }
+
+    /// The first row of each frame.
+    fn rows(e: &Editor) -> Vec<String> {
+        let mut out = vec![];
+        for f in &e.doc().frames {
+            let colors = flatten(e.doc(), f.id);
+            let letter = |c: &Color| if *c == RED { 'R' } else { ['.', 'x'][usize::from(c.a > 0)] };
+            out.push(colors[..e.doc().width].iter().map(letter).collect());
+        }
+        out
+    }
+
+    /// Four frames with a dot in the column of their number.
+    fn four_frames() -> Editor {
+        let mut e = editor(6, 1);
+        for i in 0..4 {
+            if i > 0 {
+                e.run(Command::AddFrame { copy: false });
+            }
+            stroke(&mut e, Tool::Pencil, &[(i, 0)]);
+        }
+        e
+    }
+
+    #[test]
+    fn drawing_reaches_every_chosen_frame() {
+        let mut e = four_frames();
+        let id = |e: &Editor, i: usize| e.doc().frames[i].id;
+        e.go_to_frame(id(&e, 1));
+        e.choose_through(id(&e, 3));
+        stroke(&mut e, Tool::Pencil, &[(4, 0), (5, 0)]);
+        assert_eq!(rows(&e), ["R.....", ".R..RR", "..R.RR", "...RRR"]);
+        assert_eq!(e.frame_index(), 1);
+        e.run(Command::Undo);
+        assert_eq!(rows(&e), ["R.....", ".R....", "..R...", "...R.."], "one step");
+        // Fills start from what each frame has at that place.
+        e.settings.color = BLUE;
+        stroke(&mut e, Tool::Fill, &[(2, 0)]);
+        assert_eq!(rows(&e), ["R.....", ".Rxxxx", "..x...", "xxxR.."]);
+        e.run(Command::Undo);
+        // A selection is moved, turned and deleted everywhere.
+        stroke(&mut e, Tool::Select, &[(1, 0), (3, 0)]);
+        e.run(Command::Nudge(1, 0));
+        assert_eq!(rows(&e), ["R.....", "..R...", "...R..", "....R."]);
+        e.run(Command::Transform(Transform::FlipHorizontal));
+        assert_eq!(rows(&e), ["R.....", "....R.", "...R..", "..R..."]);
+        e.run(Command::Delete);
+        assert_eq!(rows(&e), ["R.....", "......", "......", "......"]);
+        e.run(Command::Undo);
+        e.choose_toggle(id(&e, 1));
+        assert_eq!(e.frame_index(), 2, "goes on to the next chosen frame");
+        e.run(Command::Delete);
+        assert_eq!(rows(&e), ["R.....", "....R.", "......", "......"]);
+        e.go_to_frame(id(&e, 0));
+        assert_eq!(e.chosen_frames().count(), 1);
+    }
+
+    #[test]
+    fn shared_drawings_are_edited_once() {
+        let mut e = editor(3, 1);
+        e.run(Command::SetPalette(vec![RED, Color::rgb(150, 0, 0), Color::rgb(80, 0, 0)]));
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        e.run(Command::AddFrame { copy: false });
+        e.run(Command::ShareCel);
+        e.choose_through(e.doc().frames[0].id);
+        e.settings.paint = Paint::Shade;
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        assert_eq!(flatten(e.doc(), e.frame())[0], Color::rgb(150, 0, 0));
+    }
+
+    #[test]
+    fn chosen_frames_are_arranged_together() {
+        let mut e = four_frames();
+        let id = |e: &Editor, i: usize| e.doc().frames[i].id;
+        e.go_to_frame(id(&e, 1));
+        e.choose_through(id(&e, 2));
+        e.run(Command::AddFrame { copy: true });
+        assert_eq!(rows(&e), ["R.....", ".R....", "..R...", ".R....", "..R...", "...R.."]);
+        assert_eq!(e.chosen_frames().collect::<Vec<_>>(), [id(&e, 3), id(&e, 4)]);
+        e.run(Command::ReverseFrames);
+        assert_eq!(rows(&e)[3..5], ["..R...", ".R...."]);
+        e.run(Command::MoveFrame(0));
+        assert_eq!(rows(&e)[..3], ["..R...", ".R....", "R....."]);
+        e.run(Command::SetDuration(70));
+        assert_eq!(e.doc().frames.iter().map(|f| f.duration_ms).collect::<Vec<_>>(), [70, 70, 100, 100, 100, 100]);
+        e.run(Command::ShareCel);
+        assert_eq!(rows(&e)[..2], ["..R...", "..R..."]);
+        e.run(Command::RemoveFrame);
+        assert_eq!(rows(&e), ["R.....", ".R....", "..R...", "...R.."]);
+        e.choose_through(id(&e, 3));
+        assert_eq!(e.chosen_frames().count(), 4);
+        e.run(Command::RemoveFrame);
+        assert_eq!(rows(&e), ["R....."], "one frame stays");
+        e.run(Command::Undo);
+        assert_eq!(rows(&e).len(), 4);
+    }
+
+    #[test]
+    fn groups_move_and_copy_as_one_picture() {
+        let mut e = editor(6, 1);
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        e.run(Command::GroupLayer);
+        e.run(Command::AddLayer);
+        stroke(&mut e, Tool::Pencil, &[(1, 0)]);
+        let group = any_group(&e, 0).unwrap();
+        e.go_to_layer(group);
+        stroke(&mut e, Tool::Pencil, &[(5, 0)]);
+        assert_eq!(rows(&e), ["RR...."], "a group is not drawn on");
+        e.run(Command::SelectAll);
+        e.run(Command::Nudge(2, 0));
+        assert_eq!(rows(&e), ["..RR.."]);
+        assert_eq!(e.copy().colors[..2], [RED, RED]);
+        e.run(Command::Deselect);
+        e.run(Command::Transform(Transform::FlipHorizontal));
+        assert_eq!(rows(&e), ["..RR.."]);
+        let images: Vec<_> = e.doc().images.values().map(|i| (0..6).find(|&x| i.get(pt(x, 0)).0 != 0)).collect();
+        assert_eq!(images, [Some(3), Some(2)], "each layer was flipped");
+        e.run(Command::Paste(Clip { width: 1, height: 1, colors: vec![BLUE] }));
+        assert_eq!((rows(&e)[0].as_str(), e.current_layer().group), ("..xR..", false));
+    }
+
+    #[test]
+    fn merging_keeps_the_picture() {
+        let mut e = editor(4, 1);
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (2, 0)]);
+        e.run(Command::SetOpacity(200));
+        e.run(Command::AddLayer);
+        e.settings.color = BLUE;
+        stroke(&mut e, Tool::Pencil, &[(2, 0), (3, 0)]);
+        e.run(Command::SetBlend(Blend::Multiply));
+        e.run(Command::SetClip(true));
+        e.run(Command::AddFrame { copy: true });
+        e.run(Command::Transform(Transform::FlipHorizontal));
+        let looks = |e: &Editor| e.doc().frames.iter().map(|f| flatten(e.doc(), f.id)).collect::<Vec<_>>();
+        let before = looks(&e);
+        assert_ne!(before[0], before[1]);
+        e.run(Command::MergeDown);
+        assert_eq!((e.doc().layers.len(), looks(&e)), (1, before.clone()));
+        e.run(Command::Undo);
+        e.run(Command::Transform(Transform::FlipHorizontal));
+        e.go_to_layer(LayerId(1));
+        e.run(Command::GroupLayer);
+        e.go_to_layer(any_group(&e, 0).unwrap());
+        e.run(Command::SetOpacity(100));
+        let before = looks(&e);
+        e.run(Command::MergeGroup);
+        assert_eq!(looks(&e), before);
+        assert!(!e.current_layer().group && e.doc().images.len() == 4);
+        e.run(Command::MergeDown);
+        assert_eq!(e.doc().layers.len(), 2, "nothing below");
+    }
+
+    #[test]
+    fn a_reference_is_seen_and_picked_but_never_exported() {
+        let mut e = editor(4, 4);
+        let photo = Clip { width: 8, height: 4, colors: vec![BLUE; 32] };
+        e.run(Command::SetReference(Some(Reference::new(photo, 4, 4))));
+        let r = e.doc().reference.clone().unwrap();
+        assert_eq!((r.x, r.y, r.scale), (0.0, 1.0, 0.5));
+        assert_eq!(show(&e), "....\n....\n....\n....");
+        stroke(&mut e, Tool::Picker, &[(0, 0)]);
+        assert_eq!(e.settings.color, RED, "beside the picture");
+        stroke(&mut e, Tool::Picker, &[(0, 1)]);
+        assert_eq!(e.settings.color, BLUE);
+        e.run(Command::ScaleArtwork { width: 8, height: 8 });
+        let r = e.doc().reference.clone().unwrap();
+        assert_eq!((r.x, r.y, r.scale), (0.0, 2.0, 1.0));
+        e.run(Command::Undo);
+        e.run(Command::Undo);
+        assert!(e.doc().reference.is_none());
+    }
+
     #[test]
     fn random_edits_undo_and_redo_exactly() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1877,7 +2251,7 @@ mod tests {
                 } else if rnd(10) == 0 {
                     e.settings.stamp = None;
                 }
-                match rnd(42) {
+                match rnd(54) {
                     0 => e.run(Command::Delete),
                     1 => e.run(Command::Deselect),
                     2 => e.run(Command::Nudge(rnd(20) - 10, rnd(20) - 10)),
@@ -1901,7 +2275,7 @@ mod tests {
                     17 => e.run(Command::AddLayer),
                     18 => e.run(Command::DuplicateLayer),
                     19 => e.run(Command::RemoveLayer),
-                    20 => e.run(Command::MoveLayer(rnd(4) as usize)),
+                    20 => e.run(Command::MoveLayer { to: rnd(4) as usize, parent: any_group(&e, rnd(3) as usize) }),
                     21 => {
                         e.run_live(Command::SetOpacity(rnd(256) as u8));
                         e.end_live();
@@ -1943,10 +2317,26 @@ mod tests {
                             e.release();
                         }
                     }
+                    42 => e.run(Command::GroupLayer),
+                    43 => e.run(Command::Ungroup),
+                    44 => e.run(Command::MergeDown),
+                    45 => e.run(Command::MergeGroup),
+                    46 => e.run(Command::StepLayer { up: rnd(2) == 0 }),
+                    47 => e.run(Command::SetBlend(Blend::ALL[rnd(9) as usize])),
+                    48 => e.run(Command::SetClip(rnd(2) == 0)),
+                    49 => e.run(Command::ReverseFrames),
+                    50 | 51 => e.choose_through(e.doc().frames[rnd(9) as usize % e.doc().frames.len()].id),
+                    52 => e.choose_toggle(e.doc().frames[rnd(9) as usize % e.doc().frames.len()].id),
+                    53 => e.run(Command::SetReference(Some(Reference::new(
+                        Clip { width: 2, height: 1, colors: vec![RED, BLUE] },
+                        9,
+                        9,
+                    )))),
                     31 => e.run(Command::SetPalette(e.doc().used_colors())),
                     _ => stroke(&mut e, Tool::Pencil, &points),
                 }
                 assert!(e.undo.len() <= steps + 1, "one action is one step");
+                assert!(e.doc().layers_are_sound() && e.chosen.contains(&e.frame));
                 // Going elsewhere puts moved pixels down, which cuts the selection to the canvas.
                 seen.last_mut().unwrap().1 = if e.undo.len() == steps { e.selection() } else { seen.last().unwrap().1 };
                 if e.undo.len() > steps {
@@ -1968,6 +2358,7 @@ mod tests {
                             .and(e.doc().frame_index(t.to))
                             .is_some())
                     );
+                    assert!(e.chosen.contains(&e.frame));
                     let _ = (e.layer_index(), e.frame_index()); // panics if they are gone
                 }
             }

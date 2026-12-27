@@ -5,7 +5,9 @@ use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2,
     vec2,
 };
-use pixel_core::{Clip, Color, Combine, Compositor, Editor, FrameId, Held, Paint, Point, Selection, Tool};
+use pixel_core::{
+    Clip, Color, Combine, Command, Compositor, Editor, FrameId, Held, Paint, Point, Reference, Selection, Tool,
+};
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -29,6 +31,8 @@ pub struct View<'a> {
     pub repeat: bool,
     /// Frame of the running preview.
     pub playing: Option<FrameId>,
+    /// Dragging moves the reference picture.
+    pub placing: bool,
     pub theme: &'a Theme,
 }
 
@@ -37,6 +41,7 @@ pub struct View<'a> {
 pub enum Refused {
     Playing,
     HiddenLayer,
+    Group,
 }
 
 /// What a dragged handle does to the selection.
@@ -73,6 +78,7 @@ pub struct Canvas {
     handle: Option<HandleDrag>,
     /// Outline of the last selection shown that is not a rectangle.
     outline: Option<(Arc<[bool]>, Lines)>,
+    reference: Option<(Arc<Clip>, TextureHandle)>,
     /// Picture of the brush made from artwork.
     stamp: Option<(Arc<Clip>, TextureHandle)>,
     /// Canvas pixel under the pointer.
@@ -97,6 +103,7 @@ impl Canvas {
             handle: None,
             outline: None,
             stamp: None,
+            reference: None,
             hover: None,
         }
     }
@@ -180,12 +187,19 @@ impl Canvas {
         }
         let checks = Rect::from_min_size(Pos2::ZERO, everything.size() / check / 2.0);
         painter.image(self.checker.id(), everything, checks, Color32::WHITE);
+        let reference = editor.doc().reference.clone().filter(|r| r.visible || view.placing);
+        if let Some(r) = reference.as_ref().filter(|r| !r.front) {
+            self.show_reference(&painter, r, (rect.min, cell), view.placing);
+        }
         if let Some(t) = &self.texture {
             let around = if view.repeat { -1..=1 } else { 0..=0 };
             for (x, y) in around.clone().flat_map(|y| around.clone().map(move |x| (x, y))) {
                 let copy = rect.translate(rect.size() * vec2(x as f32, y as f32));
                 painter.image(t.id(), copy, FULL, Color32::WHITE);
             }
+        }
+        if let Some(r) = reference.as_ref().filter(|r| r.front) {
+            self.show_reference(&painter, r, (rect.min, cell), view.placing);
         }
         if grid && self.zoom >= 8.0 {
             draw_grid(&painter, everything.intersect(area), rect.min, cell, ppp);
@@ -216,8 +230,28 @@ impl Canvas {
             painter.line(points.clone(), Stroke::new(3.0, Color32::BLACK));
             painter.line(points, Stroke::new(1.0, Color32::WHITE));
         }
-        self.cursor(&ctx, &painter, &response, editor, tool, hover.map(to_pixel), rect.min, cell);
+        if view.placing {
+            ctx.set_cursor_icon(if hover.is_some() { egui::CursorIcon::Move } else { egui::CursorIcon::Default });
+        } else {
+            self.cursor(&ctx, &painter, &response, editor, tool, hover.map(to_pixel), rect.min, cell);
+        }
         refused
+    }
+
+    fn show_reference(&mut self, painter: &egui::Painter, r: &Reference, (origin, cell): (Pos2, f32), marked: bool) {
+        if !self.reference.as_ref().is_some_and(|(old, _)| Arc::ptr_eq(old, &r.image)) {
+            let pixels = r.image.colors.iter().map(|&c| color32(c)).collect();
+            let image = ColorImage::new([r.image.width, r.image.height], pixels);
+            let texture = painter.ctx().load_texture("reference", image, TextureOptions::LINEAR);
+            self.reference = Some((r.image.clone(), texture));
+        }
+        let size = vec2(r.image.width as f32, r.image.height as f32) * r.scale * cell;
+        let place = Rect::from_min_size(origin + vec2(r.x, r.y) * cell, size);
+        let texture = self.reference.as_ref().unwrap().1.id();
+        painter.image(texture, place, FULL, Color32::from_white_alpha(r.opacity));
+        if marked {
+            dashes(painter, place);
+        }
     }
 
     fn navigate(&mut self, ctx: &egui::Context, response: &egui::Response, size: Vec2) {
@@ -254,6 +288,22 @@ impl Canvas {
     ) -> Option<Refused> {
         let tool = view.tool;
         let mut refused = None;
+        if view.placing {
+            let menu_open = egui::Popup::is_any_open(ctx);
+            let still = ctx.input(|i| i.key_down(egui::Key::Space)) || self.button.is_some() || menu_open;
+            if response.dragged_by(PointerButton::Primary) && !still {
+                let mut new = editor.doc().reference.clone();
+                if let Some(r) = &mut new {
+                    let by = response.drag_delta() / cell;
+                    (r.x, r.y) = (r.x + by.x, r.y + by.y);
+                }
+                editor.run_live(Command::SetReference(new));
+            }
+            if response.drag_stopped() {
+                editor.end_live();
+            }
+            return None;
+        }
         let space = ctx.input(|i| i.key_down(egui::Key::Space));
         let menu_open = egui::Popup::is_any_open(ctx);
         // Every event, not just the latest position, so fast strokes stay smooth.
@@ -282,8 +332,12 @@ impl Canvas {
                         refused = Some(Refused::Playing);
                         continue;
                     }
-                    if used != Tool::Picker && !editor.current_layer().visible {
+                    if used != Tool::Picker && !editor.doc().is_layer_shown(editor.layer_index()) {
                         refused = Some(Refused::HiddenLayer);
+                        continue;
+                    }
+                    if !matches!(used, Tool::Picker | Tool::Select) && editor.current_layer().group {
+                        refused = Some(Refused::Group);
                         continue;
                     }
                     ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));

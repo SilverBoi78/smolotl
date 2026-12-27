@@ -24,11 +24,11 @@ fn start(home: &Path, file: Option<PathBuf>) -> Ui {
 
 fn at(ui: &Ui, x: i32, y: i32) -> egui::Pos2 {
     let app = ui.state();
-    app.canvas.screen_position(app.editor.doc(), Point { x, y }, ui.ctx.pixels_per_point())
+    app.tab.canvas.screen_position(app.tab.editor.doc(), Point { x, y }, ui.ctx.pixels_per_point())
 }
 
 fn color(ui: &Ui, x: i32, y: i32) -> Color {
-    let e = &ui.state().editor;
+    let e = &ui.state().tab.editor;
     flatten_pixel(e.doc(), e.frame(), Point { x, y })
 }
 
@@ -76,7 +76,7 @@ fn home() -> tempfile::TempDir {
 fn draw_erase_undo_with_the_mouse() {
     let home = home();
     let mut ui = start(home.path(), None);
-    let ink = ui.state().editor.settings.color;
+    let ink = ui.state().tab.editor.settings.color;
     drag(&mut ui, &[(2, 2), (9, 2)]);
     assert!((2..=9).all(|x| color(&ui, x, 2) == ink));
     assert_eq!(color(&ui, 10, 2), Color::CLEAR);
@@ -110,7 +110,7 @@ fn tools_and_colours_can_be_chosen() {
     assert_eq!(color(&ui, 1, 1), Color::rgb(0xb1, 0x3e, 0x53));
     click(&mut ui, "#3b5dc9");
     drag_with(&mut ui, PointerButton::Primary, Modifiers::ALT, &[(1, 1)]);
-    assert_eq!(ui.state().editor.settings.color, Color::rgb(0xb1, 0x3e, 0x53), "Alt picks");
+    assert_eq!(ui.state().tab.editor.settings.color, Color::rgb(0xb1, 0x3e, 0x53), "Alt picks");
     assert_eq!(ui.state().tool, Tool::Pencil);
     press(&mut ui, Modifiers::NONE, Key::G);
     assert_eq!(ui.state().tool, Tool::Fill);
@@ -126,7 +126,7 @@ fn typing_in_a_field_does_not_trigger_shortcuts() {
     ui.event(egui::Event::Text("#eb0".into()));
     press(&mut ui, Modifiers::NONE, Key::E);
     assert_eq!(ui.state().tool, Tool::Pencil);
-    assert_eq!(ui.state().editor.settings.color, Color::rgb(0xee, 0xbb, 0));
+    assert_eq!(ui.state().tab.editor.settings.color, Color::rgb(0xee, 0xbb, 0));
     // Clicking the canvas leaves the field, and keys work again.
     drag(&mut ui, &[(1, 1)]);
     press(&mut ui, Modifiers::NONE, Key::E);
@@ -142,9 +142,9 @@ fn copy_and_paste_with_keys() {
     drag(&mut ui, &[(0, 0), (1, 1)]);
     press(&mut ui, Modifiers::COMMAND, Key::C);
     press(&mut ui, Modifiers::NONE, Key::Escape);
-    assert_eq!(ui.state().editor.selection(), None);
+    assert_eq!(ui.state().tab.editor.selection(), None);
     press(&mut ui, Modifiers::COMMAND, Key::V);
-    let s = ui.state().editor.selection().unwrap();
+    let s = ui.state().tab.editor.selection().unwrap();
     assert_eq!((s.x, s.y, s.w, s.h), (15, 15, 2, 2));
     drag(&mut ui, &[(15, 15), (20, 21)]);
     assert_eq!((color(&ui, 15, 15).a, color(&ui, 20, 21).a, color(&ui, 0, 0).a), (0, 255, 255));
@@ -163,7 +163,7 @@ fn escape_cancels_a_stroke() {
     press(&mut ui, Modifiers::NONE, Key::Escape);
     ui.drop_at(b);
     ui.run_steps(2);
-    assert_eq!((color(&ui, 9, 9).a, ui.state().editor.can_undo()), (0, false));
+    assert_eq!((color(&ui, 9, 9).a, ui.state().tab.editor.can_undo()), (0, false));
 }
 
 #[test]
@@ -173,40 +173,102 @@ fn a_menu_click_does_not_draw() {
     click(&mut ui, "Menu");
     assert!(ui.query_by_label_contains("Save as").is_some());
     drag(&mut ui, &[(16, 16), (30, 30)]);
-    assert!(!ui.state().editor.can_undo());
+    assert!(!ui.state().tab.editor.can_undo());
     assert!(ui.query_by_label_contains("Save as").is_none(), "closes even if the pointer moved");
     click(&mut ui, "Menu");
     press(&mut ui, Modifiers::NONE, Key::Escape);
     assert!(ui.query_by_label_contains("Save as").is_none(), "Escape closes it too");
     drag(&mut ui, &[(16, 16)]);
-    assert!(ui.state().editor.can_undo());
+    assert!(ui.state().tab.editor.can_undo());
+}
+
+fn tab_names(ui: &Ui) -> Vec<String> {
+    ui.state().tabs().map(|t| t.name.clone()).collect()
 }
 
 #[test]
-fn new_artwork_asks_about_unsaved_work() {
+fn new_artwork_opens_beside_the_old() {
     let home = home();
     let mut ui = start(home.path(), None);
-    drag(&mut ui, &[(1, 1)]);
     press(&mut ui, Modifiers::COMMAND, Key::N);
     click(&mut ui, "64×64");
     click(&mut ui, "Create");
-    assert!(matches!(ui.state().dialog, Some(Dialog::Unsaved(Next::New { width: 64, height: 64 }))));
+    assert_eq!((size(&ui), tab_names(&ui).len()), ((64, 64), 1), "takes the place of a blank one");
+    drag(&mut ui, &[(1, 1)]);
+    press(&mut ui, Modifiers::NONE, Key::E);
+    click(&mut ui, "#b13e53");
+    press(&mut ui, Modifiers::COMMAND, Key::N);
+    click(&mut ui, "16×16");
+    click(&mut ui, "Create");
+    assert_eq!((size(&ui), tab_names(&ui).len(), ui.state().at), ((16, 16), 2, 1));
+    press(&mut ui, Modifiers::COMMAND, Key::Tab);
+    assert_eq!((size(&ui), color(&ui, 1, 1).a, ui.state().tool), ((64, 64), 255, Tool::Eraser));
+    press(&mut ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab);
+    assert_eq!(size(&ui), (16, 16));
+}
+
+#[test]
+fn closing_asks_about_unsaved_work() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    drag(&mut ui, &[(1, 1)]);
+    press(&mut ui, Modifiers::COMMAND, Key::W);
+    assert!(matches!(ui.state().dialog, Some(Dialog::Unsaved(Next::Close))));
     drag(&mut ui, &[(5, 5)]);
     assert_eq!(color(&ui, 5, 5).a, 0, "nothing behind a dialog reacts");
     press(&mut ui, Modifiers::NONE, Key::Escape);
     assert!(ui.state().dialog.is_none() && color(&ui, 1, 1).a == 255);
 
     // Choosing to save first carries on once the file is written.
-    ui.state_mut().request(Next::New { width: 16, height: 16 });
-    ui.run_steps(2);
+    press(&mut ui, Modifiers::COMMAND, Key::W);
     click(&mut ui, "Save");
     assert_eq!(ui.state_mut().ask.take(), Some(Ask::Save));
     let file = home.path().join("hero");
     answer(&mut ui, Ask::Save, Some(file.clone()));
     ui.run_steps(2);
-    assert_eq!(ui.state().editor.doc().width, 16);
-    let saved = pixel_io::open(&file.with_extension(pixel_io::EXTENSION)).unwrap();
-    assert_eq!(saved.width, 32);
+    assert_eq!((drawn(&ui), tab_names(&ui)), (vec![], vec!["Untitled".to_owned()]));
+    let file = file.with_extension(pixel_io::EXTENSION);
+    assert!(pixel_io::open(&file).is_ok());
+
+    // The same file again only comes to the front.
+    ui.state_mut().open(&file);
+    press(&mut ui, Modifiers::COMMAND, Key::N);
+    click(&mut ui, "Create");
+    ui.state_mut().open(&file);
+    ui.run_steps(2);
+    assert_eq!((tab_names(&ui), ui.state().at), (vec!["hero".to_owned(), "Untitled".into()], 0));
+    click(&mut ui, "Tab Untitled");
+    assert_eq!(ui.state().at, 1);
+    click(&mut ui, "Close hero");
+    assert_eq!((tab_names(&ui), ui.state().at), (vec!["Untitled".to_owned()], 0));
+}
+
+#[test]
+fn quitting_asks_about_every_tab() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    for x in 1..=3 {
+        ui.state_mut().add_tab(pixel_core::Document::new(8, 8), None, format!("art {x}"));
+        ui.run_steps(2);
+        if x != 2 {
+            drag(&mut ui, &[(x, 0)]);
+        }
+    }
+    assert_eq!(tab_names(&ui), ["art 1", "art 2", "art 3"]);
+    press(&mut ui, Modifiers::COMMAND, Key::Q);
+    assert_eq!(ui.state().at, 2);
+    click(&mut ui, "Don't save");
+    assert_eq!((ui.state().at, ui.state().quitting), (0, false));
+    click(&mut ui, "Cancel");
+    press(&mut ui, Modifiers::COMMAND, Key::Q);
+    click(&mut ui, "Don't save");
+    assert!(!ui.state().quitting && ui.state().at == 2, "staying forgets earlier answers");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    answer(&mut ui, Ask::Save, None);
+    press(&mut ui, Modifiers::COMMAND, Key::Q);
+    click(&mut ui, "Don't save");
+    click(&mut ui, "Don't save");
+    assert!(ui.state().quitting);
 }
 
 #[test]
@@ -228,17 +290,17 @@ fn save_reopen_and_unsaved_marker() {
     let file = home.path().join("sprite.smolotl");
     let mut ui = start(home.path(), None);
     drag(&mut ui, &[(1, 1), (8, 4)]);
-    assert!(ui.state().is_unsaved());
+    assert!(ui.state().tab.is_unsaved());
     answer(&mut ui, Ask::Save, Some(file.clone()));
-    assert!(!ui.state().is_unsaved());
+    assert!(!ui.state().tab.is_unsaved());
     drag(&mut ui, &[(20, 20)]);
-    assert!(ui.state().is_unsaved());
+    assert!(ui.state().tab.is_unsaved());
     press(&mut ui, Modifiers::COMMAND, Key::Z);
-    assert!(!ui.state().is_unsaved(), "undo returns to the saved version");
-    let doc = ui.state().editor.doc().clone();
+    assert!(!ui.state().tab.is_unsaved(), "undo returns to the saved version");
+    let doc = ui.state().tab.editor.doc().clone();
     drop(ui);
     let again = start(home.path(), Some(file.clone()));
-    assert_eq!(*again.state().editor.doc(), doc);
+    assert_eq!(*again.state().tab.editor.doc(), doc);
     assert_eq!(again.state().prefs.recent, [file]);
 }
 
@@ -256,7 +318,7 @@ fn problems_with_files_are_explained() {
     answer(&mut ui, Ask::Save, Some(home.path().join("junk")));
     assert_eq!(std::fs::read(&junk).unwrap(), b"hello");
     ui.state_mut().save_to(Path::new("/nowhere/at/all.smolotl"));
-    assert!(ui.state().is_unsaved());
+    assert!(ui.state().tab.is_unsaved());
 }
 
 #[test]
@@ -265,7 +327,7 @@ fn a_png_opens_as_new_artwork_and_exports() {
     let png = home.path().join("tile.png");
     std::fs::write(&png, pixel_io::encode_png(2, 1, &[Color::rgb(1, 2, 3), Color::CLEAR]).unwrap()).unwrap();
     let mut ui = start(home.path(), Some(png.clone()));
-    assert_eq!((ui.state().path.clone(), ui.state().name.as_str()), (None, "tile"));
+    assert_eq!((ui.state().tab.path.clone(), ui.state().tab.name.as_str()), (None, "tile"));
     press(&mut ui, Modifiers::COMMAND, Key::E);
     let big = Export { kind: Kind::Picture, scale: 4, ..Default::default() };
     click(&mut ui, "4×");
@@ -282,9 +344,9 @@ fn work_survives_a_crash() {
     let home = home();
     let mut ui = start(home.path(), None);
     drag(&mut ui, &[(1, 1), (6, 6)]);
-    let doc = ui.state().editor.doc().clone();
+    let doc = ui.state().tab.editor.doc().clone();
     let app = ui.state_mut();
-    app.recovery.write_now(&doc, app.editor.revision(), "dragon");
+    app.tab.recovery.write_now(&doc, app.tab.editor.revision(), "dragon");
     let folder = home.path().join("data/recovery");
     let backups = || {
         std::fs::read_dir(&folder)
@@ -299,25 +361,25 @@ fn work_survives_a_crash() {
 
     // A second window must not offer work that is still open in the first.
     let other = start(home.path(), None);
-    assert!(other.state().recovery.found.is_empty());
+    assert!(other.state().found.is_empty());
     drop(other);
 
     drop(ui); // Dropped without finishing, like a crash.
     let mut found = 0;
     let mut ui = loop {
         let ui = start(home.path(), None);
-        found += ui.state().recovery.found.len();
+        found += ui.state().found.len();
         if found > 0 {
             break ui;
         }
     };
     assert!(ui.query_by_label_contains("dragon").is_some());
     click(&mut ui, "Open it");
-    assert_eq!(*ui.state().editor.doc(), doc);
-    assert!(ui.state().is_unsaved() && ui.state().path.is_none());
+    assert_eq!(*ui.state().tab.editor.doc(), doc);
+    assert!(ui.state().tab.is_unsaved() && ui.state().tab.path.is_none());
     answer(&mut ui, Ask::Save, Some(home.path().join("dragon")));
     ui.run_steps(2);
-    ui.state_mut().recovery.finish();
+    ui.state_mut().tab.recovery.finish();
     assert_eq!(backups(), 0, "saved work needs no backup");
 }
 
@@ -364,7 +426,7 @@ fn drag_between(ui: &mut Ui, from: egui::Pos2, to: egui::Pos2) {
 }
 
 fn layer_names(ui: &Ui) -> Vec<String> {
-    ui.state().editor.doc().layers.iter().map(|l| l.name.clone()).collect()
+    ui.state().tab.editor.doc().layers.iter().map(|l| l.name.clone()).collect()
 }
 
 /// Three frames with a dot at x = 1, 2 and 3.
@@ -381,7 +443,7 @@ fn three_frames(home: &Path) -> Ui {
 
 /// The x of the dot in each frame.
 fn dots(ui: &Ui) -> Vec<i32> {
-    let doc = ui.state().editor.doc();
+    let doc = ui.state().tab.editor.doc();
     let dot = |f| (0..32).find(|&x| flatten_pixel(doc, f, Point { x, y: 0 }).a > 0).unwrap_or(-1);
     doc.frames.iter().map(|f| dot(f.id)).collect()
 }
@@ -392,9 +454,9 @@ fn frames_can_be_added_visited_and_reordered() {
     let mut ui = three_frames(home.path());
     assert_eq!(dots(&ui), [1, 2, 3]);
     press(&mut ui, Modifiers::NONE, Key::Period);
-    assert_eq!(ui.state().editor.frame_index(), 0, "goes around");
+    assert_eq!(ui.state().tab.editor.frame_index(), 0, "goes around");
     press(&mut ui, Modifiers::NONE, Key::Comma);
-    assert_eq!(ui.state().editor.frame_index(), 2);
+    assert_eq!(ui.state().tab.editor.frame_index(), 2);
     let (from, to) = (ui.get_by_label("Frame 1").rect().center(), ui.get_by_label("Frame 3").rect().center());
     drag_between(&mut ui, from, to);
     assert_eq!(dots(&ui), [2, 3, 1]);
@@ -419,12 +481,12 @@ fn playing_shows_frames_without_changing_anything() {
     let home = home();
     let mut ui = three_frames(home.path());
     click(&mut ui, "Frame 1");
-    let doc = ui.state().editor.doc().clone();
+    let doc = ui.state().tab.editor.doc().clone();
     press(&mut ui, Modifiers::NONE, Key::Enter);
     let mut seen = vec![];
     for _ in 0..30 {
         ui.step();
-        let shown = ui.state().playing.unwrap();
+        let shown = ui.state().tab.playing.unwrap();
         if seen.last() != Some(&shown) {
             seen.push(shown);
         }
@@ -433,16 +495,16 @@ fn playing_shows_frames_without_changing_anything() {
     assert!(seen.starts_with(&ids) && seen.len() >= 4, "{seen:?} {ids:?}");
     // Zooming leaves it running, touching the canvas only stops it.
     press(&mut ui, Modifiers::NONE, Key::Plus);
-    assert!(ui.state().playback.is_some());
+    assert!(ui.state().tab.playback.is_some());
     drag(&mut ui, &[(9, 9), (12, 9)]);
-    assert!(ui.state().playback.is_none());
-    assert_eq!((ui.state().editor.frame_index(), ui.state().editor.doc()), (0, &doc));
+    assert!(ui.state().tab.playback.is_none());
+    assert_eq!((ui.state().tab.editor.frame_index(), ui.state().tab.editor.doc()), (0, &doc));
     click(&mut ui, "Play");
     click(&mut ui, "Stop");
-    assert!(ui.state().playback.is_none());
+    assert!(ui.state().tab.playback.is_none());
     click(&mut ui, "Play");
     press(&mut ui, Modifiers::NONE, Key::Escape);
-    assert!(ui.state().playback.is_none());
+    assert!(ui.state().tab.playback.is_none());
 }
 
 #[test]
@@ -450,7 +512,7 @@ fn frame_time_can_be_set() {
     let home = home();
     let mut ui = three_frames(home.path());
     let field = ui.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Frame time").rect().center();
-    let times = |ui: &Ui| ui.state().editor.doc().frames.iter().map(|f| f.duration_ms).collect::<Vec<_>>();
+    let times = |ui: &Ui| ui.state().tab.editor.doc().frames.iter().map(|f| f.duration_ms).collect::<Vec<_>>();
     drag_between(&mut ui, field, field + vec2(60.0, 0.0));
     let new = times(&ui)[2];
     assert!(new > 100, "{new}");
@@ -472,23 +534,23 @@ fn tags_can_be_made_changed_and_removed() {
     ui.run_steps(2);
     click(&mut ui, "Back and forth");
     click(&mut ui, "Create tag");
-    let doc = ui.state().editor.doc();
+    let doc = ui.state().tab.editor.doc();
     assert_eq!((doc.tags[0].name.as_str(), doc.tag_range(&doc.tags[0])), ("walk", (1, 2)));
     // Playing inside a tag stays there.
     press(&mut ui, Modifiers::NONE, Key::Enter);
-    let first = ui.state().editor.doc().frames[0].id;
+    let first = ui.state().tab.editor.doc().frames[0].id;
     for _ in 0..30 {
         ui.step();
-        assert_ne!(ui.state().playing, Some(first));
+        assert_ne!(ui.state().tab.playing, Some(first));
     }
     click(&mut ui, "Tag walk");
     ui.event(egui::Event::Text("er".into()));
     press(&mut ui, Modifiers::NONE, Key::Enter);
-    assert_eq!(ui.state().editor.doc().tags[0].name, "walker");
-    assert!(ui.state().playback.is_none(), "Enter in a dialog does not play");
+    assert_eq!(ui.state().tab.editor.doc().tags[0].name, "walker");
+    assert!(ui.state().tab.playback.is_none(), "Enter in a dialog does not play");
     click(&mut ui, "Tag walker");
     click(&mut ui, "Delete tag");
-    assert!(ui.state().editor.doc().tags.is_empty());
+    assert!(ui.state().tab.editor.doc().tags.is_empty());
 }
 
 #[test]
@@ -507,7 +569,7 @@ fn layers_can_be_managed() {
     click(&mut ui, &format!("Hide {second}"));
     assert_eq!(color(&ui, 1, 1), ink);
     drag(&mut ui, &[(5, 5)]);
-    assert_eq!(ui.state().editor.current_layer().name, second);
+    assert_eq!(ui.state().tab.editor.current_layer().name, second);
     assert_eq!(color(&ui, 5, 5).a, 0);
     assert!(ui.state().notice.as_ref().unwrap().0.contains("layer is hidden"));
     click(&mut ui, &format!("Show {second}"));
@@ -531,10 +593,10 @@ fn layers_can_be_managed() {
 
     let slider = ui.get_by_role(egui::accesskit::Role::Slider).rect();
     drag_between(&mut ui, slider.right_center() - vec2(8.0, 0.0), slider.center());
-    let opacity = ui.state().editor.current_layer().opacity;
+    let opacity = ui.state().tab.editor.current_layer().opacity;
     assert!((90..170).contains(&opacity), "{opacity}");
     press(&mut ui, Modifiers::COMMAND, Key::Z);
-    assert_eq!(ui.state().editor.current_layer().opacity, 255);
+    assert_eq!(ui.state().tab.editor.current_layer().opacity, 255);
     choose(&mut ui, "hat", "Delete");
     assert_eq!(layer_names(&ui), [first]);
 }
@@ -594,7 +656,7 @@ fn menu(ui: &mut Ui, item: &str) {
 }
 
 fn size(ui: &Ui) -> (usize, usize) {
-    (ui.state().editor.doc().width, ui.state().editor.doc().height)
+    (ui.state().tab.editor.doc().width, ui.state().tab.editor.doc().height)
 }
 
 fn set_number(ui: &mut Ui, label: &str, value: &str) {
@@ -645,7 +707,6 @@ fn sheets_can_be_imported() {
     ui.state_mut().export_to(&png, &Export::default());
     std::fs::remove_file(png.with_extension("json")).unwrap();
     menu(&mut ui, "Import sprite sheet…");
-    click(&mut ui, "Don't save");
     assert_eq!(ui.state_mut().ask.take(), Some(Ask::Sheet));
     answer(&mut ui, Ask::Sheet, Some(png));
     ui.run_steps(3);
@@ -653,7 +714,7 @@ fn sheets_can_be_imported() {
     assert!(ui.query_by_label_contains("2 across, 1 down").is_some());
     set_number(&mut ui, "Frame width", "32");
     click(&mut ui, "Import");
-    assert_eq!((dots(&ui), ui.state().name.as_str()), (vec![1, 2, 3], "hero"));
+    assert_eq!((dots(&ui), ui.state().tab.name.as_str()), (vec![1, 2, 3], "hero"));
     answer(&mut ui, Ask::Sheet, Some(home.path().join("missing.png")));
     assert!(matches!(ui.state().dialog, Some(Dialog::Message { .. })));
 }
@@ -670,7 +731,7 @@ fn palettes_open_and_save() {
     answer(&mut ui, Ask::OpenPalette, Some(file.clone()));
     ui.run_steps(2);
     let two = [Color::rgb(255, 0, 0), Color::rgb(0, 0, 255)];
-    assert_eq!(ui.state().editor.doc().palette, two);
+    assert_eq!(ui.state().tab.editor.doc().palette, two);
     for (name, saved) in [("mine", "mine.gpl"), ("other.hex", "other.hex")] {
         answer(&mut ui, Ask::SavePalette, Some(home.path().join(name)));
         assert_eq!(pixel_io::open_palette(&std::fs::read(home.path().join(saved)).unwrap()).unwrap(), two);
@@ -679,11 +740,11 @@ fn palettes_open_and_save() {
     drag(&mut ui, &[(1, 1)]);
     click(&mut ui, "Palette menu");
     click(&mut ui, "Use this artwork's colours");
-    assert_eq!(ui.state().editor.doc().palette, two[..1]);
+    assert_eq!(ui.state().tab.editor.doc().palette, two[..1]);
     std::fs::write(&file, "not a palette").unwrap();
     answer(&mut ui, Ask::OpenPalette, Some(file));
     assert!(matches!(ui.state().dialog, Some(Dialog::Message { .. })));
-    assert_eq!(ui.state().editor.doc().palette, two[..1]);
+    assert_eq!(ui.state().tab.editor.doc().palette, two[..1]);
 }
 
 #[test]
@@ -696,7 +757,7 @@ fn a_colour_can_be_replaced_everywhere() {
     assert!(ui.state().dialog.is_some(), "the same colour twice does nothing");
     click(&mut ui, "Use #b13e53");
     click(&mut ui, "Replace");
-    let e = &ui.state().editor;
+    let e = &ui.state().tab.editor;
     let shown: Vec<_> =
         (0..3).map(|i| flatten_pixel(e.doc(), e.doc().frames[i].id, Point { x: i as i32 + 1, y: 0 })).collect();
     assert_eq!(shown, [red; 3]);
@@ -782,7 +843,7 @@ fn commands_can_be_found_by_typing() {
     };
     run(&mut ui, "circle");
     let app = ui.state();
-    assert_eq!((app.tool, app.editor.settings.shape), (Tool::Shape, pixel_core::ShapeKind::Ellipse));
+    assert_eq!((app.tool, app.tab.editor.settings.shape), (Tool::Shape, pixel_core::ShapeKind::Ellipse));
     assert!(app.dialog.is_none());
     run(&mut ui, "canvas s");
     assert!(matches!(ui.state().dialog, Some(Dialog::Size(_))), "Enter only opened it");
@@ -797,7 +858,7 @@ fn commands_can_be_found_by_typing() {
     say(&mut ui, "mirror");
     press(&mut ui, Modifiers::NONE, Key::ArrowDown);
     press(&mut ui, Modifiers::NONE, Key::Enter);
-    let mirrored = |ui: &Ui| (ui.state().editor.settings.mirror_x, ui.state().editor.settings.mirror_y);
+    let mirrored = |ui: &Ui| (ui.state().tab.editor.settings.mirror_x, ui.state().tab.editor.settings.mirror_y);
     assert_eq!(mirrored(&ui), (false, true));
     press(&mut ui, Modifiers::COMMAND, Key::K);
     say(&mut ui, "canvas in");
@@ -844,14 +905,14 @@ fn shortcuts_can_be_changed() {
     row(&mut ui, "Shortcut for Trim empty edges");
     press(&mut ui, CTRL_SHIFT, Key::T);
     click(&mut ui, "Close");
-    let ellipse = |ui: &Ui| ui.state().editor.settings.shape == pixel_core::ShapeKind::Ellipse;
+    let ellipse = |ui: &Ui| ui.state().tab.editor.settings.shape == pixel_core::ShapeKind::Ellipse;
     press(&mut ui, Modifiers::NONE, Key::E);
     assert!(ui.state().tool == Tool::Shape && ellipse(&ui));
     press(&mut ui, Modifiers::NONE, Key::B);
     drag(&mut ui, &[(3, 3)]);
     press(&mut ui, CTRL_SHIFT, Key::T);
     assert_eq!(size(&ui), (1, 1));
-    ui.state_mut().recovery.finish();
+    ui.state_mut().tab.recovery.finish();
     drop(ui);
 
     // Still so the next time.
@@ -903,7 +964,7 @@ fn dithering_and_shading() {
     press(&mut ui, Modifiers::NONE, Key::S);
     let light = |ui: &Ui, x| {
         let c = color(ui, x, 2);
-        assert!(ui.state().editor.doc().palette.contains(&c));
+        assert!(ui.state().tab.editor.doc().palette.contains(&c));
         c.r as i32 + c.g as i32 + c.b as i32
     };
     let before = light(&ui, 5);
@@ -920,7 +981,7 @@ fn gradients_go_to_a_second_colour() {
     let home = home();
     let mut ui = start(home.path(), None);
     press(&mut ui, Modifiers::SHIFT, Key::G);
-    assert_eq!((ui.state().tool, ui.state().editor.settings.fill), (Tool::Fill, pixel_core::FillStyle::Gradient));
+    assert_eq!((ui.state().tool, ui.state().tab.editor.settings.fill), (Tool::Fill, pixel_core::FillStyle::Gradient));
     click(&mut ui, "#b13e53");
     ui.get_by_label_contains("Gradient to").click();
     ui.run_steps(3);
@@ -949,7 +1010,7 @@ fn selections_of_any_shape() {
     drag(&mut ui, &[(4, 4), (11, 11)]);
     click(&mut ui, "#b13e53");
     drag(&mut ui, &[(20, 4), (23, 7)]);
-    let count = |ui: &Ui| ui.state().editor.selected().map_or(0, |s| s.points().count());
+    let count = |ui: &Ui| ui.state().tab.editor.selected().map_or(0, |s| s.points().count());
 
     press(&mut ui, Modifiers::NONE, Key::W);
     drag(&mut ui, &[(5, 5)]);
@@ -965,7 +1026,7 @@ fn selections_of_any_shape() {
     // A triangle: the corner opposite the long side stays out.
     press(&mut ui, Modifiers::NONE, Key::Q);
     drag(&mut ui, &[(4, 4), (11, 4), (4, 11), (4, 4)]);
-    let s = ui.state().editor.selected().unwrap();
+    let s = ui.state().tab.editor.selected().unwrap();
     assert!(s.contains(Point { x: 5, y: 5 }) && !s.contains(Point { x: 10, y: 10 }));
     press(&mut ui, Modifiers::NONE, Key::Delete);
     assert_eq!((color(&ui, 5, 5).a, color(&ui, 10, 10).a), (0, 255));
@@ -973,12 +1034,12 @@ fn selections_of_any_shape() {
     click(&mut ui, "Take away from selection (Ctrl)");
     click(&mut ui, "Rectangle");
     drag(&mut ui, &[(0, 0), (31, 5)]);
-    assert_eq!(ui.state().editor.selection().unwrap().y, 6);
+    assert_eq!(ui.state().tab.editor.selection().unwrap().y, 6);
 }
 
 /// Where a handle is, given the corner of the selection it sits at.
 fn handle(ui: &Ui, x: f32, y: f32, away: egui::Vec2) -> egui::Pos2 {
-    let s = ui.state().editor.selection().unwrap();
+    let s = ui.state().tab.editor.selection().unwrap();
     let cell = at(ui, 1, 0).x - at(ui, 0, 0).x;
     let zero = at(ui, 0, 0) - egui::Vec2::splat(cell / 2.0);
     zero + vec2(s.x as f32 + s.w as f32 * x, s.y as f32 + s.h as f32 * y) * cell + away
@@ -997,7 +1058,7 @@ fn selections_can_be_stretched_and_turned() {
 
     let corner = handle(&ui, 1.0, 1.0, vec2(6.0, 6.0));
     drag_between(&mut ui, corner, corner + vec2(4.0, 4.0) * cell);
-    let s = ui.state().editor.selection().unwrap();
+    let s = ui.state().tab.editor.selection().unwrap();
     assert_eq!((s.x, s.y, s.w, s.h), (10, 10, 8, 8));
     assert_eq!(drawn(&ui).len(), before.len() * 4);
     press(&mut ui, Modifiers::COMMAND, Key::Z);
@@ -1009,7 +1070,7 @@ fn selections_can_be_stretched_and_turned() {
     ui.step();
     ui.hover_at(corner - vec2(2.0, 2.0) * cell);
     ui.run_steps(2);
-    let s = ui.state().editor.selection().unwrap();
+    let s = ui.state().tab.editor.selection().unwrap();
     assert_eq!((s.x, s.y, s.right(), s.bottom()), (8, 8, 14, 14));
     press(&mut ui, Modifiers::NONE, Key::Escape);
     ui.hover_at(corner - vec2(3.0, 3.0) * cell);
@@ -1042,7 +1103,7 @@ fn artwork_can_become_a_brush() {
     click(&mut ui, "More for the selection");
     ui.get_by_label_contains("Make a brush").click();
     ui.run_steps(3);
-    assert_eq!((ui.state().tool, ui.state().editor.selection()), (Tool::Pencil, None));
+    assert_eq!((ui.state().tool, ui.state().tab.editor.selection()), (Tool::Pencil, None));
     drag(&mut ui, &[(10, 10)]);
     let (ink, red, blue) = (Color::rgb(0x1a, 0x1c, 0x2c), Color::rgb(0xb1, 0x3e, 0x53), Color::rgb(0x3b, 0x5d, 0xc9));
     assert_eq!((color(&ui, 10, 10), color(&ui, 11, 10)), (ink, red));
@@ -1098,7 +1159,7 @@ fn tool_options_fit_the_smallest_window() {
         let rect = ui.get_by_label(last).rect();
         assert!(rect.right() <= right, "{what}: {last} {rect} {right}");
     };
-    ui.state_mut().editor.settings.size = 32;
+    ui.state_mut().tab.editor.settings.size = 32;
     for action in [
         Action::Paint(Paint::Solid),
         Action::Paint(Paint::Dither),
@@ -1124,7 +1185,37 @@ fn tool_options_fit_the_smallest_window() {
         ui.state_mut().act(Action::Paint(paint));
         check(&mut ui, "own brush", "Mirror top and bottom");
     }
+    ui.state_mut().set_reference(pixel_core::Clip { width: 3, height: 2, colors: vec![Color::rgb(9, 9, 9); 6] });
+    check(&mut ui, "reference", "Done");
+    ui.state_mut().tab.placing = false;
     let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
+
+    // Two layers fit under the colours, also with everything the panel can show.
+    ui.state_mut().edit(pixel_core::Command::SetReference(None));
+    ui.state_mut().act(Action::AddLayer);
+    ui.state_mut().act(Action::AddFrame);
+    ui.run_steps(5);
+    let palette = ui.get_by_label("Palette").rect();
+    let (clip, add) = (ui.get_by_label("Show only where the layer below is drawn"), ui.get_by_label("Add layer"));
+    assert!(palette.bottom() + 30.0 < add.rect().top() && add.rect().bottom() <= clip.rect().top());
+    let edge = add.rect().right();
+    assert!(clip.rect().right() <= edge, "{} {edge}", clip.rect());
+    let (upper, lower) = (ui.get_by_label("Layer 2").rect(), ui.get_by_label("Layer 1").rect());
+    let strip = ui.get_by_label("Frame 1").rect();
+    assert!(clip.rect().bottom() <= upper.top() && lower.center().y < strip.top() - 40.0, "{lower} {strip}");
+    for blend in pixel_core::Blend::ALL {
+        ui.state_mut().edit(pixel_core::Command::SetBlend(blend));
+        ui.run_steps(3);
+        let clip = ui.get_by_label("Show only where the layer below is drawn").rect();
+        assert!(clip.right() <= edge, "{blend:?} {clip} {edge}");
+    }
+    for i in 0..5 {
+        ui.state_mut().add_tab(pixel_core::Document::new(8, 8), None, format!("a rather long name {i}"));
+        ui.run_steps(3);
+    }
+    ui.run_steps(30);
+    let (tab, undo) = (ui.get_by_label("Tab a rather long name 4").rect(), ui.get_by_label("Undo").rect());
+    assert!(tab.right() <= undo.left() && ui.get_by_label("Menu").rect().right() <= tab.left(), "{tab} {undo}");
     press(&mut ui, Modifiers::COMMAND, Key::K);
     ui.run_steps(3);
     let last = ui.get_by_label("Quit").rect();
@@ -1141,6 +1232,156 @@ fn tool_options_fit_the_smallest_window() {
     assert!(window.contains_rect(button), "{button}");
 }
 
+fn click_with(ui: &mut Ui, modifiers: Modifiers, label: &str) {
+    ui.get_by_label(label).click_modifiers(modifiers);
+    ui.run_steps(3);
+}
+
+#[test]
+fn several_frames_are_edited_at_once() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    click(&mut ui, "Frame 1");
+    click_with(&mut ui, Modifiers::SHIFT, "Frame 3");
+    assert!(ui.query_by_label("3 frames chosen").is_some());
+    drag(&mut ui, &[(0, 0)]);
+    assert_eq!(dots(&ui), [0, 0, 0]);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(dots(&ui), [1, 2, 3]);
+    click_with(&mut ui, Modifiers::COMMAND, "Frame 2");
+    press(&mut ui, Modifiers::NONE, Key::H);
+    assert_eq!(dots(&ui), [30, 2, 28]);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    choose(&mut ui, "Frame 3", "Reverse order");
+    assert_eq!(dots(&ui), [3, 2, 1]);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+
+    // Dragging one of them takes all along.
+    click(&mut ui, "Frame 2");
+    click_with(&mut ui, Modifiers::SHIFT, "Frame 3");
+    let (from, to) = (ui.get_by_label("Frame 3").rect().center(), ui.get_by_label("Frame 1").rect().center());
+    drag_between(&mut ui, from, to);
+    assert_eq!(dots(&ui), [2, 3, 1]);
+    choose(&mut ui, "Frame 1", "New tag from here…");
+    assert!(matches!(ui.state().dialog, Some(Dialog::Tag { from: 1, to: 2, .. })));
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert_eq!(ui.state().tab.editor.chosen_frames().count(), 1);
+    press(&mut ui, CTRL_SHIFT, Key::A);
+    choose(&mut ui, "Frame 1", "Share one drawing");
+    drag(&mut ui, &[(1, 0)]);
+    assert_eq!(dots(&ui), [1, 1, 1]);
+}
+
+/// Names from the top, with a dash for each group around them.
+fn layer_tree(ui: &Ui) -> Vec<String> {
+    let doc = ui.state().tab.editor.doc();
+    (0..doc.layers.len()).rev().map(|i| "-".repeat(doc.layer_depth(i)) + &doc.layers[i].name).collect()
+}
+
+#[test]
+fn layers_can_be_grouped() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    drag(&mut ui, &[(1, 1)]);
+    click(&mut ui, "Put layer in a new group");
+    click(&mut ui, "Add layer");
+    drag(&mut ui, &[(3, 1)]);
+    assert_eq!(layer_tree(&ui), ["Group 1", "-Layer 3", "-Layer 1"]);
+
+    // The whole group can be hidden and moved, but not drawn on.
+    click(&mut ui, "Hide Group 1");
+    assert_eq!(drawn(&ui), []);
+    drag(&mut ui, &[(5, 5)]);
+    assert!(ui.state().notice.as_ref().unwrap().0.contains("layer is hidden"));
+    click(&mut ui, "Show Group 1");
+    click(&mut ui, "Group 1");
+    drag(&mut ui, &[(5, 5)]);
+    assert!(ui.state().notice.as_ref().unwrap().0.contains("This is a group"));
+    press(&mut ui, Modifiers::COMMAND, Key::A);
+    press(&mut ui, Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(drawn(&ui), [(1, 2), (3, 2)]);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+
+    click(&mut ui, "Fold Group 1");
+    assert!(ui.query_by_label("Layer 1").is_none());
+    click(&mut ui, "Unfold Group 1");
+    // Out of the group by dragging above it, and into it by dropping on it.
+    let middle = |ui: &Ui, name| ui.get_by_label(name).rect().center();
+    let (from, to) = (middle(&ui, "Layer 1"), ui.get_by_label("Group 1").rect().center_top() + vec2(0.0, 3.0));
+    drag_between(&mut ui, from, to);
+    assert_eq!(layer_tree(&ui), ["Layer 1", "Group 1", "-Layer 3"]);
+    let (from, to) = (middle(&ui, "Layer 1"), middle(&ui, "Group 1"));
+    drag_between(&mut ui, from, to);
+    assert_eq!(layer_tree(&ui), ["Group 1", "-Layer 1", "-Layer 3"]);
+    choose(&mut ui, "Layer 3", "Take out of group");
+    assert_eq!(layer_tree(&ui), ["Layer 3", "Group 1", "-Layer 1"]);
+    choose(&mut ui, "Layer 3", "Merge down");
+    assert_eq!((layer_tree(&ui), drawn(&ui)), (vec!["Group 1".to_owned()], vec![(1, 2), (3, 2)]));
+}
+
+#[test]
+fn layers_blend_and_clip() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    click(&mut ui, "#38b764");
+    drag(&mut ui, &[(1, 1), (4, 1)]);
+    click(&mut ui, "Add layer");
+    click(&mut ui, "#94b0c2");
+    drag(&mut ui, &[(3, 1), (8, 1)]);
+    click(&mut ui, "Show only where the layer below is drawn");
+    assert_eq!(drawn(&ui).len(), 4);
+    let combo = ui.get_by_role(egui::accesskit::Role::ComboBox);
+    combo.click();
+    ui.run_steps(3);
+    click(&mut ui, "Multiply");
+    let (green, mixed) = (color(&ui, 1, 1), color(&ui, 4, 1));
+    assert_eq!(green, Color::rgb(0x38, 0xb7, 0x64));
+    assert_eq!(mixed, Color::rgb(33, 126, 76));
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(color(&ui, 4, 1), Color::rgb(0x94, 0xb0, 0xc2));
+}
+
+#[test]
+fn a_reference_picture_can_be_placed() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    let photo = home.path().join("photo.png");
+    let (red, blue) = (Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+    std::fs::write(&photo, pixel_io::encode_png(2, 2, &[red, blue, blue, blue]).unwrap()).unwrap();
+    menu(&mut ui, "Reference picture…");
+    assert_eq!(ui.state_mut().ask.take(), Some(Ask::Reference));
+    answer(&mut ui, Ask::Reference, Some(photo));
+    ui.run_steps(3);
+    let place = |ui: &Ui| ui.state().tab.editor.doc().reference.as_ref().map(|r| (r.x.round(), r.y.round(), r.scale));
+    assert_eq!(place(&ui), Some((0.0, 0.0, 16.0)));
+    let (from, to) = (at(&ui, 5, 5), at(&ui, 15, 13));
+    drag_between(&mut ui, from, to);
+    let (x, y, _) = place(&ui).unwrap();
+    assert!((9.0..=10.0).contains(&x) && (7.0..=8.0).contains(&y), "{x} {y}");
+    assert_eq!(drawn(&ui), [], "nothing is drawn meanwhile");
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(place(&ui), Some((0.0, 0.0, 16.0)), "one step");
+    set_number(&mut ui, "Reference width", "16");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert_eq!(place(&ui), Some((8.0, 8.0, 8.0)), "grows and shrinks about its middle");
+    click(&mut ui, "Done");
+
+    // Its colours can be picked, and it can be drawn over.
+    press(&mut ui, Modifiers::NONE, Key::I);
+    drag(&mut ui, &[(9, 9)]);
+    assert_eq!(ui.state().tab.editor.settings.color, red);
+    press(&mut ui, Modifiers::NONE, Key::B);
+    drag(&mut ui, &[(9, 9)]);
+    assert_eq!(drawn(&ui), [(9, 9)]);
+    click(&mut ui, "Hide Reference");
+    assert!(!ui.state().tab.editor.doc().reference.as_ref().unwrap().visible);
+    click(&mut ui, "Reference");
+    click(&mut ui, "More for the reference");
+    click(&mut ui, "Remove");
+    assert_eq!(place(&ui), None);
+}
+
 /// `PIXEL_SHOTS=folder cargo test -p smolotl shots` saves pictures of the app.
 #[test]
 fn shots() {
@@ -1149,8 +1390,8 @@ fn shots() {
     let mut ui = start(home.path(), None);
     let shoot = |ui: &mut Ui, name: &str| ui.render().unwrap().save(folder.join(name)).unwrap();
     click(&mut ui, "Shape");
-    ui.state_mut().editor.settings.shape = pixel_core::ShapeKind::Ellipse;
-    ui.state_mut().editor.settings.shape_filled = true;
+    ui.state_mut().tab.editor.settings.shape = pixel_core::ShapeKind::Ellipse;
+    ui.state_mut().tab.editor.settings.shape_filled = true;
     click(&mut ui, "#38b764");
     drag(&mut ui, &[(5, 8), (26, 27)]);
     click(&mut ui, "#a7f070");
@@ -1246,6 +1487,48 @@ fn shots() {
     ui.state_mut().export_to(&folder.join("slime.gif"), &Export { kind: Kind::Gif, scale: 8, ..sheet });
 }
 
+/// `PIXEL_SHOTS=folder cargo test -p smolotl layer_shots`
+#[test]
+fn layer_shots() {
+    let Some(folder) = std::env::var_os("PIXEL_SHOTS").map(PathBuf::from) else { return };
+    let home = home();
+    let mut ui = start(home.path(), None);
+    let shoot = |ui: &mut Ui, name: &str| ui.render().unwrap().save(folder.join(name)).unwrap();
+    let mascot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/mascot.smolotl");
+    ui.state_mut().open(&mascot);
+    ui.run_steps(5);
+    click(&mut ui, "Put layer in a new group");
+    click(&mut ui, "Add layer");
+    click(&mut ui, "Show only where the layer below is drawn");
+    ui.state_mut().edit(pixel_core::Command::SetBlend(pixel_core::Blend::Multiply));
+    ui.state_mut().edit(pixel_core::Command::RenameLayer("Shadow".into()));
+    ui.state_mut().tab.editor.settings.color = Color::rgb(0x94, 0xb0, 0xc2);
+    click(&mut ui, "Frame 2");
+    click_with(&mut ui, Modifiers::SHIFT, "Frame 4");
+    ui.state_mut().tab.editor.settings.size = 6;
+    let (w, h) = size(&ui);
+    let (w, h) = (w as i32, h as i32);
+    drag(&mut ui, &[(w / 4, h - h / 4), (w - w / 4, h - h / 4)]);
+    shoot(&mut ui, "layers.png");
+    ui.state_mut().add_tab(pixel_core::Document::new(48, 48), None, "forest".into());
+    let photo = pixel_io::export_png(&pixel_io::open(&mascot).unwrap(), pixel_core::FrameId(1), 8).unwrap();
+    ui.state_mut().set_reference(pixel_io::open_picture(&photo).unwrap());
+    ui.run_steps(5);
+    shoot(&mut ui, "reference.png");
+    ui.state_mut().tab.placing = false;
+    ui.state_mut().step_tab(true);
+    ui.state_mut().prefs.dark = false;
+    crate::theme::apply(&ui.ctx.clone(), false);
+    ui.run_steps(5);
+    ui.get_by_label("Shadow").click_secondary();
+    ui.run_steps(3);
+    shoot(&mut ui, "layer-menu.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    ui.set_size(vec2(720.0, 480.0));
+    ui.run_steps(5);
+    shoot(&mut ui, "small-layers.png");
+}
+
 /// `PIXEL_SHOTS=folder cargo test -p smolotl drawing_shots`
 #[test]
 fn drawing_shots() {
@@ -1256,7 +1539,7 @@ fn drawing_shots() {
     // A night sky with a mirrored pot in front.
     press(&mut ui, Modifiers::SHIFT, Key::G);
     click(&mut ui, "#29366f");
-    ui.state_mut().editor.settings.second = Color::rgb(0xef, 0x7d, 0x57);
+    ui.state_mut().tab.editor.settings.second = Color::rgb(0xef, 0x7d, 0x57);
     drag(&mut ui, &[(16, 4), (16, 28)]);
     shoot(&mut ui, "gradient.png");
     click(&mut ui, "Add layer");
@@ -1270,19 +1553,19 @@ fn drawing_shots() {
     drag(&mut ui, &[(15, 20)]);
     press(&mut ui, Modifiers::NONE, Key::X);
     press(&mut ui, Modifiers::NONE, Key::S);
-    ui.state_mut().editor.settings.size = 5;
+    ui.state_mut().tab.editor.settings.size = 5;
     drag(&mut ui, &[(21, 17), (22, 23), (17, 26)]);
-    ui.state_mut().editor.settings.size = 3;
+    ui.state_mut().tab.editor.settings.size = 3;
     drag_with(&mut ui, PointerButton::Secondary, Modifiers::NONE, &[(11, 17), (11, 20)]);
     press(&mut ui, Modifiers::NONE, Key::X);
     shoot(&mut ui, "shade.png");
     press(&mut ui, Modifiers::NONE, Key::X);
     press(&mut ui, Modifiers::NONE, Key::W);
-    ui.state_mut().editor.settings.fill_connected = false;
+    ui.state_mut().tab.editor.settings.fill_connected = false;
     drag(&mut ui, &[(11, 23)]);
     shoot(&mut ui, "wand.png");
     press(&mut ui, Modifiers::COMMAND, Key::A);
-    ui.state_mut().editor.settings.select = pixel_core::SelectKind::Rectangle;
+    ui.state_mut().tab.editor.settings.select = pixel_core::SelectKind::Rectangle;
     drag(&mut ui, &[(30, 1)]);
     press(&mut ui, Modifiers::NONE, Key::Escape);
     drag(&mut ui, &[(7, 8), (24, 27)]);

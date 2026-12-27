@@ -15,6 +15,7 @@ mod panels;
 mod playback;
 mod recovery;
 mod settings;
+mod tabs;
 #[cfg(test)]
 mod tests;
 mod theme;

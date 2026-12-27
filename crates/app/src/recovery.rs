@@ -1,6 +1,6 @@
 //! Backups of unsaved work, for when the app or computer stops unexpectedly.
 //!
-//! Each running app owns a slot: a locked file plus the backup next to it. The
+//! Each open tab owns a slot: a locked file plus the backup next to it. The
 //! system drops the lock when the app ends, however it ends, so a backup whose
 //! lock is free was left behind by a crash.
 
@@ -74,8 +74,6 @@ enum Message {
 pub struct Recovery {
     worker: Option<(Sender<Message>, JoinHandle<()>)>,
     problems: Receiver<String>,
-    /// Backups left by earlier sessions.
-    pub found: Vec<Slot>,
     /// Revision in the backup, if there is one.
     written: Option<u64>,
     last: Option<Instant>,
@@ -83,7 +81,6 @@ pub struct Recovery {
 
 impl Recovery {
     pub fn start(folder: &Path) -> Self {
-        let found = leftovers(folder);
         let (report, problems) = channel();
         let worker = match Slot::create(folder) {
             Ok(slot) => {
@@ -95,7 +92,7 @@ impl Recovery {
                 None
             }
         };
-        Recovery { worker, problems, found, written: None, last: None }
+        Recovery { worker, problems, written: None, last: None }
     }
 
     fn send(&self, message: Message) {
@@ -171,7 +168,8 @@ fn work(mut slot: Slot, inbox: Receiver<Message>, report: Sender<String>) {
     }
 }
 
-fn leftovers(folder: &Path) -> Vec<Slot> {
+/// Backups left by earlier sessions, newest first.
+pub fn leftovers(folder: &Path) -> Vec<Slot> {
     let Ok(entries) = fs::read_dir(folder) else { return vec![] };
     let mut found = vec![];
     for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "lock")) {

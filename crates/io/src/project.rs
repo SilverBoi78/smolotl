@@ -4,8 +4,8 @@
 use crate::image_file::{decode_png, encode_png};
 use crate::{Error, Result, invalid};
 use pixel_core::{
-    Color, ColorMode, Direction, Document, Frame, FrameId, Image, ImageId, Layer, LayerId, MAX_PALETTE, MAX_SIZE,
-    Pixel, Tag,
+    Blend, Color, ColorMode, Direction, Document, Frame, FrameId, Image, ImageId, Layer, LayerId, MAX_PALETTE,
+    MAX_SIZE, Pixel, Reference, Tag,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,8 +13,10 @@ use std::io::{Read, Seek, Write};
 use std::sync::Arc;
 
 const FORMAT: &str = "pixel-art-project";
-const VERSION: u32 = 1;
+/// 2 added groups, blending, clipping and reference pictures.
+const VERSION: u32 = 2;
 const MAX_MANIFEST: u64 = 64 << 20;
+const REFERENCE: &str = "reference.png";
 /// More than an incompressible image of the largest size needs.
 const MAX_IMAGE: u64 = 80 << 20;
 
@@ -38,6 +40,8 @@ struct Manifest {
     #[serde(default)]
     tags: Vec<TagEntry>,
     cels: Vec<CelEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference: Option<ReferenceEntry>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -53,6 +57,53 @@ struct LayerEntry {
     name: String,
     visible: bool,
     opacity: u8,
+    #[serde(default)]
+    blend: Mix,
+    #[serde(default)]
+    clip: bool,
+    #[serde(default)]
+    group: bool,
+    #[serde(default)]
+    parent: Option<u32>,
+}
+
+/// The names in the file, which must not change.
+#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+enum Mix {
+    #[default]
+    Normal,
+    Darken,
+    Multiply,
+    Subtract,
+    Lighten,
+    Screen,
+    Add,
+    Overlay,
+    Difference,
+}
+
+const MIXES: [(Mix, Blend); 9] = [
+    (Mix::Normal, Blend::Normal),
+    (Mix::Darken, Blend::Darken),
+    (Mix::Multiply, Blend::Multiply),
+    (Mix::Subtract, Blend::Subtract),
+    (Mix::Lighten, Blend::Lighten),
+    (Mix::Screen, Blend::Screen),
+    (Mix::Add, Blend::Add),
+    (Mix::Overlay, Blend::Overlay),
+    (Mix::Difference, Blend::Difference),
+];
+
+/// Its picture is `reference.png`.
+#[derive(Serialize, Deserialize)]
+struct ReferenceEntry {
+    x: f32,
+    y: f32,
+    scale: f32,
+    opacity: u8,
+    front: bool,
+    visible: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,11 +150,28 @@ pub fn write_project(doc: &Document, out: impl Write + Seek) -> Result<()> {
         layers: doc
             .layers
             .iter()
-            .map(|l| LayerEntry { id: l.id.0, name: l.name.clone(), visible: l.visible, opacity: l.opacity })
+            .map(|l| LayerEntry {
+                id: l.id.0,
+                name: l.name.clone(),
+                visible: l.visible,
+                opacity: l.opacity,
+                blend: MIXES.iter().find(|m| m.1 == l.blend).expect("every blend mode has a name").0,
+                clip: l.clip,
+                group: l.group,
+                parent: l.parent.map(|p| p.0),
+            })
             .collect(),
         frames: doc.frames.iter().map(|f| FrameEntry { id: f.id.0, duration_ms: f.duration_ms }).collect(),
         tags: doc.tags.iter().map(tag_entry).collect(),
         cels: doc.cels.iter().map(|(&(l, f), i)| CelEntry { layer: l.0, frame: f.0, image: i.0 }).collect(),
+        reference: doc.reference.as_ref().map(|r| ReferenceEntry {
+            x: r.x,
+            y: r.y,
+            scale: r.scale,
+            opacity: r.opacity,
+            front: r.front,
+            visible: r.visible,
+        }),
     };
     let mut zip = zip::ZipWriter::new(out);
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -112,6 +180,10 @@ pub fn write_project(doc: &Document, out: impl Write + Seek) -> Result<()> {
     for id in doc.cels.values().collect::<BTreeSet<_>>() {
         zip.start_file(image_name(id.0), options).map_err(zip_error)?;
         zip.write_all(&encode_image(doc, &doc.images[id])?)?;
+    }
+    if let Some(r) = &doc.reference {
+        zip.start_file(REFERENCE, options).map_err(zip_error)?;
+        zip.write_all(&encode_png(r.image.width, r.image.height, &r.image.colors)?)?;
     }
     zip.finish().map_err(zip_error)?;
     Ok(())
@@ -148,13 +220,25 @@ pub fn read_project(input: impl Read + Seek) -> Result<Document> {
     doc.layers = m
         .layers
         .into_iter()
-        .map(|l| Layer { id: LayerId(l.id), name: l.name, visible: l.visible, opacity: l.opacity })
+        .map(|l| Layer {
+            visible: l.visible,
+            opacity: l.opacity,
+            blend: MIXES.iter().find(|m| m.0 as u8 == l.blend as u8).expect("every name has a blend mode").1,
+            clip: l.clip,
+            group: l.group,
+            parent: l.parent.map(LayerId),
+            ..Layer::new(LayerId(l.id), l.name)
+        })
         .collect();
     doc.frames = m.frames.into_iter().map(|f| Frame { id: FrameId(f.id), duration_ms: f.duration_ms.max(1) }).collect();
     let layers: BTreeSet<_> = doc.layers.iter().map(|l| l.id).collect();
     let frames: BTreeSet<_> = doc.frames.iter().map(|f| f.id).collect();
     if layers.len() != doc.layers.len() || frames.len() != doc.frames.len() {
         return Err(invalid("it has two layers or frames with the same number"));
+    }
+
+    if !doc.layers_are_sound() || doc.layers.iter().all(|l| l.group) {
+        return Err(invalid("its layer groups are mixed up"));
     }
 
     for t in m.tags {
@@ -170,10 +254,11 @@ pub fn read_project(input: impl Read + Seek) -> Result<Document> {
         doc.tags.push(Tag { name: t.name, from, to, direction });
     }
 
+    let drawable: BTreeSet<_> = doc.layers.iter().filter(|l| !l.group).map(|l| l.id).collect();
     let mut images = BTreeMap::new();
     for cel in m.cels {
         let place = (LayerId(cel.layer), FrameId(cel.frame));
-        if !layers.contains(&place.0) || !frames.contains(&place.1) {
+        if !drawable.contains(&place.0) || !frames.contains(&place.1) {
             return Err(invalid("it has artwork for a missing layer or frame"));
         }
         let id = ImageId(cel.image);
@@ -184,6 +269,15 @@ pub fn read_project(input: impl Read + Seek) -> Result<Document> {
         doc.cels.insert(place, id);
     }
     doc.images = images;
+    if let Some(r) = m.reference {
+        let image = Arc::new(decode_png(&read_entry(&mut zip, REFERENCE, MAX_IMAGE)?)?);
+        let sizes = [r.x, r.y, r.scale];
+        if r.scale <= 0.0 || sizes.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
+            return Err(invalid("its reference picture is out of place"));
+        }
+        let ReferenceEntry { x, y, scale, opacity, front, visible } = r;
+        doc.reference = Some(Reference { image, x, y, scale, opacity, front, visible });
+    }
     Ok(doc)
 }
 
@@ -274,7 +368,19 @@ mod tests {
         let mut doc = Document::new(70, 3);
         doc.mode = mode;
         doc.palette = vec![Color::rgb(1, 2, 3), Color::rgba(200, 100, 50, 128)];
-        doc.layers.push(Layer { id: LayerId(7), name: "Ünï \"quoted\"".into(), visible: false, opacity: 40 });
+        let group = Some(LayerId(9));
+        let odd = Layer {
+            visible: false,
+            opacity: 40,
+            blend: Blend::Screen,
+            clip: true,
+            parent: group,
+            ..doc.layers[0].clone()
+        };
+        doc.layers.push(Layer { id: LayerId(7), name: "Ünï \"quoted\"".into(), ..odd });
+        doc.layers.push(Layer { group: true, ..Layer::new(LayerId(9), "Group") });
+        let photo = pixel_core::Clip { width: 2, height: 1, colors: vec![Color::rgb(7, 8, 9); 2] };
+        doc.reference = Some(Reference { x: -1.5, front: true, ..Reference::new(photo, 70, 3) });
         doc.frames.push(Frame { id: FrameId(5), duration_ms: 250 });
         doc.tags.push(Tag { name: "walk".into(), from: FrameId(1), to: FrameId(5), direction: Direction::PingPong });
         for (l, f, x, c) in [(1, 1, 0, 0), (1, 1, 69, 1), (7, 5, 30, 1)] {
@@ -320,7 +426,12 @@ mod tests {
     #[test]
     fn bad_manifests_are_refused() {
         assert!(read_project(Cursor::new(with_manifest(|_| ()))).is_ok(), "re-zipped files open");
-        let cases: [fn(&mut serde_json::Value); 10] = [
+        let cases: [fn(&mut serde_json::Value); 15] = [
+            |m| m["layers"][1]["parent"] = 1.into(),
+            |m| m["layers"][2]["parent"] = 9.into(),
+            |m| m["cels"][0]["layer"] = 9.into(),
+            |m| m["layers"][1]["blend"] = "sparkle".into(),
+            |m| m["reference"]["scale"] = 0.into(),
             |m| m["tags"][0]["to"] = 99.into(),
             |m| m["format"] = "other".into(),
             |m| m["width"] = 0.into(),
@@ -335,16 +446,24 @@ mod tests {
         for (i, case) in cases.iter().enumerate() {
             assert!(matches!(read_project(Cursor::new(with_manifest(case))), Err(Error::Invalid(_))), "case {i}");
         }
-        let newer = with_manifest(|m| *m = serde_json::json!({ "format": FORMAT, "version": 2, "surprise": true }));
-        assert!(matches!(read_project(Cursor::new(newer)), Err(Error::TooNew(2))));
+        let newer = with_manifest(|m| *m = serde_json::json!({ "format": FORMAT, "version": 3, "surprise": true }));
+        assert!(matches!(read_project(Cursor::new(newer)), Err(Error::TooNew(3))));
     }
 
     #[test]
-    fn projects_from_before_tags_still_open() {
+    fn the_first_version_still_opens() {
         let old = with_manifest(|m| {
-            m.as_object_mut().unwrap().remove("tags");
+            m["version"] = 1.into();
+            m["layers"].as_array_mut().unwrap().pop();
+            for gone in ["tags", "reference"] {
+                m.as_object_mut().unwrap().remove(gone);
+            }
+            for l in m["layers"].as_array_mut().unwrap() {
+                ["blend", "clip", "group", "parent"].iter().for_each(|k| drop(l.as_object_mut().unwrap().remove(*k)));
+            }
         });
-        assert!(read_project(Cursor::new(old)).unwrap().tags.is_empty());
+        let doc = read_project(Cursor::new(old)).unwrap();
+        assert!(doc.tags.is_empty() && doc.reference.is_none() && !doc.has_groups_or_effects());
     }
 
     /// Damaged files must give an error or a document, never a crash.

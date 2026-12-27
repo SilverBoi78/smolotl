@@ -15,6 +15,7 @@ serde_json = "1"
 # Our own files are stored without compression, because PNGs already are.
 # Deflate is here so that a project re-zipped by hand still opens.
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zune-jpeg = "0.5"
 
 [dev-dependencies]
 tempfile = "3"

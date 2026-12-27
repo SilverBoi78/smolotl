@@ -13,6 +13,11 @@ impl Folders {
         let or_temp = |dir: Option<PathBuf>| dir.unwrap_or_else(std::env::temp_dir).join(crate::APP_ID);
         Folders { config: or_temp(dirs::config_dir()), data: or_temp(dirs::data_local_dir()) }
     }
+
+    /// Backups of unsaved work.
+    pub fn recovery(&self) -> PathBuf {
+        self.data.join("recovery")
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

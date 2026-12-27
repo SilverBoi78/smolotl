@@ -159,7 +159,7 @@ impl Export {
 impl App {
     pub fn export_to(&mut self, path: &Path, export: &Export) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        match export.write(self.editor.doc(), self.editor.frame(), path) {
+        match export.write(self.tab.editor.doc(), self.tab.editor.frame(), path) {
             Ok(None) => self.say(format!("Exported {name}")),
             Ok(Some(other)) => self.fail(
                 "Nothing was exported",

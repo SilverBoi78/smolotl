@@ -4,6 +4,7 @@ mod animation_file;
 mod atomic;
 mod image_file;
 mod palette_file;
+mod picture_file;
 mod project;
 mod sheet_import;
 
@@ -11,6 +12,7 @@ pub use animation_file::{SpriteSheet, export_gif, export_sheet};
 pub use atomic::write_atomically;
 pub use image_file::{MAX_EXPORT_SIZE, decode_png, document_from_clip, encode_png, export_png};
 pub use palette_file::{PALETTE_EXTENSIONS, open_palette, write_palette};
+pub use picture_file::{PICTURE_EXTENSIONS, open_picture, shrink_picture};
 pub use project::{read_project, write_project};
 pub use sheet_import::{Grid, cut_sheet, decode_sheet};
 

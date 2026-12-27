@@ -50,6 +50,27 @@ impl Document {
         }
     }
 
+    /// Tags that lose their first or last frame shrink. Cels stay until `tidy`.
+    pub(crate) fn remove_frame(&mut self, index: usize) {
+        let ranges: Vec<_> = self.tags.iter().map(|t| self.tag_range(t)).collect();
+        let old = self.frames.clone();
+        self.frames.remove(index);
+        let mut kept = vec![];
+        for (mut tag, (mut a, mut b)) in std::mem::take(&mut self.tags).into_iter().zip(ranges) {
+            if a == index && b == index {
+                continue;
+            }
+            if a == index {
+                a += 1;
+            } else if b == index {
+                b -= 1;
+            }
+            (tag.from, tag.to) = (old[a].id, old[b].id);
+            kept.push(tag);
+        }
+        self.tags = kept;
+    }
+
     /// Whether another frame or layer shows the same image.
     pub fn is_shared(&self, layer: LayerId, frame: FrameId) -> bool {
         let image = self.cels.get(&(layer, frame));

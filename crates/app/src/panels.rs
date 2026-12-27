@@ -1,16 +1,16 @@
 use crate::actions::Action;
 use crate::adjust::{Replace, palette_picker};
-use crate::app::{App, Next};
+use crate::app::{App, Ask};
 use crate::canvas::color32;
 use crate::dialogs::Dialog;
 use crate::icons::Icon;
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Frame, Layout, Panel, Popup, PopupCloseBehavior, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    self, Align, Align2, Color32, DragValue, FontId, Frame, Layout, Panel, Popup, PopupCloseBehavior, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use pixel_core::{
-    BrushShape, Color, Combine, Command, DEFAULT_PALETTE, Density, FillStyle, MAX_PALETTE, Paint, SelectKind, Settings,
-    ShapeKind, Tool, Transform,
+    BrushShape, Clip, Color, Combine, Command, DEFAULT_PALETTE, Density, FillStyle, MAX_PALETTE, Paint, Reference,
+    SelectKind, Settings, ShapeKind, Tool, Transform,
 };
 
 const BUTTON: f32 = 40.0;
@@ -43,7 +43,7 @@ impl App {
             Panel::bottom("layers").resizable(false).exact_size(height).frame(list).show(ui, |ui| self.layers(ui));
             self.colors(ui);
         });
-        if !self.recovery.found.is_empty() {
+        if !self.found.is_empty() {
             Panel::top("recovery").resizable(false).frame(bar).show(ui, |ui| self.recovery_bar(ui));
         }
         Panel::top("options").resizable(false).exact_size(42.0).frame(bar).show(ui, |ui| {
@@ -118,9 +118,14 @@ impl App {
                 let room = ui.ctx().content_rect().height() - 60.0;
                 egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| self.menu(ui));
             });
-            ui.strong(&self.name);
-            if self.is_unsaved() {
-                ui.colored_label(self.theme().dim, "not saved");
+            if self.parked.is_empty() {
+                ui.strong(&self.tab.name);
+                if self.tab.is_unsaved() {
+                    ui.colored_label(self.theme().dim, "not saved");
+                }
+            } else {
+                const BUTTONS: f32 = 290.0;
+                self.tab_strip(ui, (ui.available_width() - BUTTONS).max(120.0));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -134,7 +139,7 @@ impl App {
                 if self.icon_button(ui, Icon::Search, "Find a command", Some(search), false, true, 32.0).clicked() {
                     self.act(search);
                 }
-                let zoom = ui.button(self.canvas.zoom_text()).on_hover_text("Zoom");
+                let zoom = ui.button(self.tab.canvas.zoom_text()).on_hover_text("Zoom");
                 Popup::menu(&zoom).show(|ui| {
                     for (name, action) in
                         [("Fit in window", Action::Fit), ("Zoom in", Action::ZoomIn), ("Zoom out", Action::ZoomOut)]
@@ -143,13 +148,13 @@ impl App {
                     }
                 });
                 if self
-                    .icon_button(ui, Icon::Redo, "Redo", Some(Action::Redo), false, self.editor.can_redo(), 32.0)
+                    .icon_button(ui, Icon::Redo, "Redo", Some(Action::Redo), false, self.tab.editor.can_redo(), 32.0)
                     .clicked()
                 {
                     self.act(Action::Redo);
                 }
                 if self
-                    .icon_button(ui, Icon::Undo, "Undo", Some(Action::Undo), false, self.editor.can_undo(), 32.0)
+                    .icon_button(ui, Icon::Undo, "Undo", Some(Action::Undo), false, self.tab.editor.can_undo(), 32.0)
                     .clicked()
                 {
                     self.act(Action::Undo);
@@ -177,7 +182,7 @@ impl App {
                 for path in self.prefs.recent.clone() {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     if ui.button(name).on_hover_text(path.to_string_lossy()).clicked() {
-                        self.request(Next::Open(path));
+                        self.open(&path);
                     }
                 }
             });
@@ -186,13 +191,15 @@ impl App {
         self.menu_item(ui, "Save", Action::Save);
         self.menu_item(ui, "Save as…", Action::SaveAs);
         self.menu_item(ui, "Export…", Action::Export);
+        self.menu_item(ui, "Close", Action::CloseTab);
         ui.separator();
         self.menu_item(ui, "Canvas size…", Action::CanvasSize);
         self.menu_item(ui, "Trim empty edges", Action::Trim);
         self.menu_item(ui, "Replace colour…", Action::ReplaceColor);
         self.menu_item(ui, "Add outline…", Action::Outline);
+        self.menu_item(ui, "Reference picture…", Action::Reference);
         ui.separator();
-        let mut repeat = self.repeat;
+        let mut repeat = self.tab.repeat;
         let hint =
             self.tip("Shows copies all around, to check that edges join. Drawing wraps around too", Action::Repeat);
         if ui.checkbox(&mut repeat, "Repeat artwork").on_hover_text(hint).changed() {
@@ -216,7 +223,7 @@ impl App {
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 4.0;
         // A tool that is set to something special shows that.
-        let s = &self.editor.settings;
+        let s = &self.tab.editor.settings;
         let pencil = match s.paint {
             Paint::Solid => Icon::Pencil,
             Paint::Dither => Icon::Dither,
@@ -250,9 +257,9 @@ impl App {
         value: fn(&mut Settings) -> &mut T,
     ) {
         for &(this, icon, name, action) in choices {
-            let chosen = *value(&mut self.editor.settings) == this;
+            let chosen = *value(&mut self.tab.editor.settings) == this;
             if self.icon_button(ui, icon, name, action, chosen, true, 26.0).clicked() {
-                *value(&mut self.editor.settings) = this;
+                *value(&mut self.tab.editor.settings) = this;
             }
         }
     }
@@ -266,6 +273,11 @@ impl App {
     /// Only what the current tool can use.
     fn options(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 4.0;
+        if self.tab.placing
+            && let Some(reference) = self.tab.editor.doc().reference.clone()
+        {
+            return self.reference_options(ui, reference);
+        }
         match self.tool {
             Tool::Pencil => {
                 self.icon_choice(
@@ -283,11 +295,11 @@ impl App {
                     |s| &mut s.paint,
                 );
                 ui.separator();
-                match self.editor.settings.paint {
+                match self.tab.editor.settings.paint {
                     Paint::Solid => {}
                     Paint::Dither => self.density_option(ui),
                     Paint::Shade => {
-                        let s = &mut self.editor.settings;
+                        let s = &mut self.tab.editor.settings;
                         let hint = "The right button does the opposite";
                         ui.selectable_value(&mut s.lighten, false, "Darker").on_hover_text(hint);
                         ui.selectable_value(&mut s.lighten, true, "Lighter").on_hover_text(hint);
@@ -312,7 +324,7 @@ impl App {
                     |s| &mut s.fill,
                 );
                 ui.separator();
-                match self.editor.settings.fill {
+                match self.tab.editor.settings.fill {
                     FillStyle::Solid => {}
                     FillStyle::Dither => self.density_option(ui),
                     FillStyle::Gradient => {
@@ -320,14 +332,14 @@ impl App {
                         ui.separator();
                     }
                 }
-                ui.checkbox(&mut self.editor.settings.fill_connected, "Connected area only")
+                ui.checkbox(&mut self.tab.editor.settings.fill_connected, "Connected area only")
                     .on_hover_text("Off: covers this colour everywhere");
-                if self.editor.settings.fill != FillStyle::Gradient {
+                if self.tab.editor.settings.fill != FillStyle::Gradient {
                     self.mirror_option(ui);
                 }
             }
             Tool::Shape => {
-                let s = &mut self.editor.settings;
+                let s = &mut self.tab.editor.settings;
                 ui.selectable_value(&mut s.shape, ShapeKind::Line, "Line");
                 ui.selectable_value(&mut s.shape, ShapeKind::Rectangle, "Rectangle");
                 ui.selectable_value(&mut s.shape, ShapeKind::Ellipse, "Ellipse");
@@ -346,6 +358,52 @@ impl App {
         }
     }
 
+    fn reference_options(&mut self, ui: &mut Ui, old: Reference) {
+        let mut new = old.clone();
+        let width = old.image.width as f32;
+        let label = ui.label("Reference width");
+        let mut across = old.scale * width;
+        let field = DragValue::new(&mut across).range(1.0..=40_000.0).speed(0.2).max_decimals(1);
+        let size = ui.add(field).labelled_by(label.id).on_hover_text("In pixels of the artwork");
+        if size.changed() {
+            // Grows from the middle.
+            let (scale, height) = (across / width, old.image.height as f32);
+            new.x += (old.scale - scale) * width / 2.0;
+            new.y += (old.scale - scale) * height / 2.0;
+            new.scale = scale;
+        }
+        self.live_change(&size, size.changed(), Command::SetReference(Some(new.clone())));
+        let label = ui.label("Opacity");
+        let mut percent = (old.opacity as f32 / 2.55).round();
+        let field = DragValue::new(&mut percent).range(0.0..=100.0).speed(1.0).fixed_decimals(0).suffix("%");
+        let opacity = ui.add(field).labelled_by(label.id);
+        new.opacity = (percent * 2.55).round() as u8;
+        self.live_change(&opacity, opacity.changed(), Command::SetReference(Some(new.clone())));
+        if ui.checkbox(&mut new.front, "In front").on_hover_text("Shows it over the artwork, not behind it").changed() {
+            self.edit(Command::SetReference(Some(new)));
+        }
+        let more = self.icon_button(ui, Icon::More, "More for the reference", None, false, true, 26.0);
+        Popup::menu(&more).show(|ui| {
+            if ui.button("Fit to canvas").clicked() {
+                let doc = self.tab.editor.doc();
+                let Reference { x, y, scale, .. } =
+                    Reference::new(Clip { colors: vec![], ..*old.image }, doc.width, doc.height);
+                self.edit(Command::SetReference(Some(Reference { x, y, scale, ..old.clone() })));
+            }
+            if ui.button("Another picture…").clicked() {
+                self.ask = Some(Ask::Reference);
+            }
+            self.menu_item(ui, "Paste a picture", Action::PasteReference);
+            if ui.button("Remove").clicked() {
+                self.edit(Command::SetReference(None));
+                self.tab.placing = false;
+            }
+        });
+        if ui.button("Done").on_hover_text("Done (Esc)").clicked() {
+            self.tab.placing = false;
+        }
+    }
+
     fn density_option(&mut self, ui: &mut Ui) {
         self.icon_choice(
             ui,
@@ -360,8 +418,8 @@ impl App {
     }
 
     fn brush_option(&mut self, ui: &mut Ui) {
-        if self.editor.settings.stamp.is_some() {
-            let s = &mut self.editor.settings;
+        if self.tab.editor.settings.stamp.is_some() {
+            let s = &mut self.tab.editor.settings;
             ui.checkbox(&mut s.stamp_tinted, "My colour")
                 .on_hover_text("Paint the brush's shape in the current colour");
             ui.checkbox(&mut s.stamp_apart, "Apart").on_hover_text("Leave room between copies, so they do not smear");
@@ -371,11 +429,11 @@ impl App {
             return;
         }
         self.size_option(ui);
-        if self.editor.settings.size == 1 {
-            let on = self.editor.settings.pixel_perfect;
+        if self.tab.editor.settings.size == 1 {
+            let on = self.tab.editor.settings.pixel_perfect;
             let name = "Pixel-perfect: removes extra corner pixels, so thin curves look clean";
             if self.icon_button(ui, Icon::PixelPerfect, name, None, on, true, 26.0).clicked() {
-                self.editor.settings.pixel_perfect = !on;
+                self.tab.editor.settings.pixel_perfect = !on;
             }
         } else {
             self.icon_choice(
@@ -391,14 +449,14 @@ impl App {
 
     fn mirror_option(&mut self, ui: &mut Ui) {
         ui.separator();
-        let (x, y) = (self.editor.settings.mirror_x, self.editor.settings.mirror_y);
+        let (x, y) = (self.tab.editor.settings.mirror_x, self.tab.editor.settings.mirror_y);
         self.icon_toggle(ui, Icon::MirrorX, "Mirror left and right", Action::MirrorX, x);
         self.icon_toggle(ui, Icon::MirrorY, "Mirror top and bottom", Action::MirrorY, y);
     }
 
     fn gradient_option(&mut self, ui: &mut Ui) {
         ui.label("To");
-        let mut second = self.editor.settings.second;
+        let mut second = self.tab.editor.settings.second;
         let label =
             if second.a == 0 { "Gradient to nothing".into() } else { format!("Gradient to {}", second.to_hex()) };
         let swatch = self.swatch(ui, second, &label, false, Vec2::splat(26.0));
@@ -408,8 +466,8 @@ impl App {
                 second = Color::CLEAR;
             }
         });
-        self.editor.settings.second = second;
-        ui.checkbox(&mut self.editor.settings.smooth, "Smooth")
+        self.tab.editor.settings.second = second;
+        ui.checkbox(&mut self.tab.editor.settings.smooth, "Smooth")
             .on_hover_text("Uses in-between colours instead of a dither pattern");
     }
 
@@ -428,17 +486,17 @@ impl App {
             (Icon::Plus, "Add to selection (Shift)", Combine::Add),
             (Icon::Minus, "Take away from selection (Ctrl)", Combine::Subtract),
         ] {
-            let on = self.editor.settings.combine == how;
+            let on = self.tab.editor.settings.combine == how;
             if self.icon_button(ui, icon, name, None, on, true, 26.0).clicked() {
-                self.editor.settings.combine = if on { Combine::Replace } else { how };
+                self.tab.editor.settings.combine = if on { Combine::Replace } else { how };
             }
         }
-        if self.editor.settings.select == SelectKind::SameColor {
-            ui.checkbox(&mut self.editor.settings.fill_connected, "Connected")
+        if self.tab.editor.settings.select == SelectKind::SameColor {
+            ui.checkbox(&mut self.tab.editor.settings.fill_connected, "Connected")
                 .on_hover_text("Off: this colour everywhere");
         }
         ui.separator();
-        let Some(area) = self.editor.selection() else {
+        let Some(area) = self.tab.editor.selection() else {
             for (name, action) in [("Select all", Action::SelectAll), ("Paste", Action::Paste)] {
                 if ui.button(name).on_hover_text(self.tip(name, action)).clicked() {
                     self.act(action);
@@ -480,7 +538,7 @@ impl App {
         if ui.button("−").on_hover_text(self.tip("Smaller", Action::Smaller)).clicked() {
             self.act(Action::Smaller);
         }
-        ui.label(self.editor.settings.size.to_string());
+        ui.label(self.tab.editor.settings.size.to_string());
         if ui.button("+").on_hover_text(self.tip("Bigger", Action::Bigger)).clicked() {
             self.act(Action::Bigger);
         }
@@ -489,7 +547,7 @@ impl App {
     fn colors(&mut self, ui: &mut Ui) {
         let t = self.theme();
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        let current = self.editor.settings.color;
+        let current = self.tab.editor.settings.color;
         ui.horizontal(|ui| {
             let swatch = self.swatch(ui, current, "Current colour", false, vec2(2.0 * SWATCH + 4.0, SWATCH));
             Popup::from_toggle_button_response(&swatch).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(
@@ -497,12 +555,13 @@ impl App {
                     let mut c = color32(Color { a: 255, ..current });
                     ui.spacing_mut().slider_width = 200.0;
                     if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
-                        self.editor.settings.color =
+                        self.tab.editor.settings.color =
                             Color::rgba(c.r(), c.g(), c.b(), if current.a == 0 { 255 } else { current.a });
                     }
                 },
             );
-            let room = self.editor.doc().palette.len() < MAX_PALETTE && !self.editor.doc().palette.contains(&current);
+            let room =
+                self.tab.editor.doc().palette.len() < MAX_PALETTE && !self.tab.editor.doc().palette.contains(&current);
             let add = ui.add_enabled(
                 room,
                 egui::Button::new(RichText::new("+").size(18.0)).min_size(vec2(2.0 * SWATCH + 4.0, SWATCH)),
@@ -512,7 +571,7 @@ impl App {
                 .on_disabled_hover_text("Already in the palette")
                 .clicked()
             {
-                self.editor.run(Command::AddColor(current));
+                self.tab.editor.run(Command::AddColor(current));
             }
         });
         let field_id = ui.make_persistent_id("hex");
@@ -526,7 +585,7 @@ impl App {
         if ui.add(field).on_hover_text("Colour code").changed()
             && let Some(c) = Color::from_hex(&self.hex)
         {
-            self.editor.settings.color = c;
+            self.tab.editor.settings.color = c;
         }
         ui.add_space(4.0);
         ui.separator();
@@ -539,17 +598,17 @@ impl App {
         });
 
         let mut command = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (row, colors) in self.editor.doc().palette.clone().chunks(4).enumerate() {
+        egui::ScrollArea::vertical().min_scrolled_height(0.0).show(ui, |ui| {
+            for (row, colors) in self.tab.editor.doc().palette.clone().chunks(4).enumerate() {
                 ui.horizontal(|ui| {
                     for (i, &c) in colors.iter().enumerate() {
                         let r = self.swatch(ui, c, &c.to_hex(), c == current, Vec2::splat(SWATCH));
                         if r.clicked() {
-                            self.editor.settings.color = c;
+                            self.tab.editor.settings.color = c;
                         }
                         r.context_menu(|ui| {
                             if ui.button("Replace in artwork…").clicked() {
-                                self.dialog = Some(Dialog::Replace(Replace::new(self.editor.doc(), c, current)));
+                                self.dialog = Some(Dialog::Replace(Replace::new(self.tab.editor.doc(), c, current)));
                             }
                             if ui.button("Remove from palette").clicked() {
                                 command = Some(Command::RemoveColor(row * 4 + i));
@@ -558,12 +617,12 @@ impl App {
                     }
                 });
             }
-            if self.editor.doc().palette.is_empty() {
+            if self.tab.editor.doc().palette.is_empty() {
                 ui.colored_label(t.dim, "The palette is empty. Pick a colour and press + to add it.");
             }
         });
         if let Some(c) = command {
-            self.editor.run(c);
+            self.tab.editor.run(c);
         }
     }
 
@@ -579,7 +638,7 @@ impl App {
             self.act(Action::SavePalette);
         }
         ui.separator();
-        let drawn = !self.editor.doc().images.is_empty();
+        let drawn = !self.tab.editor.doc().images.is_empty();
         if ui.add_enabled(drawn, egui::Button::new("Use this artwork's colours")).clicked() {
             self.act(Action::ArtworkPalette);
         }
@@ -606,20 +665,20 @@ impl App {
 
     fn recovery_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.colored_label(self.theme().accent, format!("Unsaved work was found: {}", self.recovery.found[0].name()));
+            ui.colored_label(self.theme().accent, format!("Unsaved work was found: {}", self.found[0].name()));
             if ui.button("Open it").clicked() {
-                self.request(Next::Recover(0));
+                self.recover(0);
             } else if ui.button("Delete it").clicked() {
-                self.recovery.found.remove(0).remove();
+                self.found.remove(0).remove();
             }
         });
     }
 
     fn status(&self, ui: &Ui, area: Rect) {
         let t = self.theme();
-        let doc = self.editor.doc();
+        let doc = self.tab.editor.doc();
         let mut text = format!("{} × {}", doc.width, doc.height);
-        if let Some(p) = self.canvas.hover {
+        if let Some(p) = self.tab.canvas.hover {
             text += &format!("    {}, {}", p.x, p.y);
         }
         let label = |text: String, at: egui::Pos2, align: Align2, color: Color32| {

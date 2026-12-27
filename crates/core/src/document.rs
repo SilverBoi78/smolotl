@@ -1,7 +1,9 @@
 use crate::animation::Tag;
 use crate::color::{Color, ColorMode, DEFAULT_PALETTE};
+use crate::editor::Clip;
 use crate::geometry::{Point, Rect};
 use crate::image::Image;
+use crate::layers::Blend;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -21,12 +23,56 @@ pub struct Layer {
     pub name: String,
     pub visible: bool,
     pub opacity: u8,
+    pub blend: Blend,
+    /// Shows only where the nearest unclipped layer below, in the same group,
+    /// is drawn.
+    pub clip: bool,
+    /// Holds the layers that name it as their parent, instead of drawings.
+    pub group: bool,
+    pub parent: Option<LayerId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     pub id: FrameId,
     pub duration_ms: u32,
+}
+
+/// A picture to look at while drawing. Never part of an export.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reference {
+    pub image: Arc<Clip>,
+    /// Top left corner, in canvas pixels.
+    pub x: f32,
+    pub y: f32,
+    /// Canvas pixels per picture pixel.
+    pub scale: f32,
+    pub opacity: u8,
+    /// Over the artwork instead of behind it.
+    pub front: bool,
+    pub visible: bool,
+}
+
+impl Reference {
+    /// In the middle of the canvas, as large as fits.
+    pub fn new(image: Clip, width: usize, height: usize) -> Self {
+        let (w, h) = (width as f32, height as f32);
+        let scale = (w / image.width as f32).min(h / image.height as f32);
+        let (x, y) = ((w - image.width as f32 * scale) / 2.0, (h - image.height as f32 * scale) / 2.0);
+        Reference { image: Arc::new(image), x, y, scale, opacity: 128, front: false, visible: true }
+    }
+
+    /// The colour under the middle of a canvas pixel.
+    pub fn color_at(&self, p: Point) -> Color {
+        let (x, y) = ((p.x as f32 + 0.5 - self.x) / self.scale, (p.y as f32 + 0.5 - self.y) / self.scale);
+        let inside = self.visible && x >= 0.0 && y >= 0.0;
+        let (x, y) = (x as usize, y as usize);
+        if inside && x < self.image.width && y < self.image.height {
+            self.image.colors[y * self.image.width + x]
+        } else {
+            Color::CLEAR
+        }
+    }
 }
 
 /// A piece of artwork: a grid of layers × frames.
@@ -47,6 +93,7 @@ pub struct Document {
     pub tags: Vec<Tag>,
     pub cels: BTreeMap<(LayerId, FrameId), ImageId>,
     pub images: BTreeMap<ImageId, Arc<Image>>,
+    pub reference: Option<Reference>,
 }
 
 impl Document {
@@ -57,11 +104,12 @@ impl Document {
             height,
             mode: ColorMode::Rgba,
             palette: DEFAULT_PALETTE.to_vec(),
-            layers: vec![Layer { id: LayerId(1), name: "Layer 1".into(), visible: true, opacity: 255 }],
+            layers: vec![Layer::new(LayerId(1), "Layer 1")],
             frames: vec![Frame { id: FrameId(1), duration_ms: 100 }],
             tags: vec![],
             cels: BTreeMap::new(),
             images: BTreeMap::new(),
+            reference: None,
         }
     }
 
@@ -77,7 +125,7 @@ impl Document {
         self.images.get(self.cels.get(&(layer, frame))?)
     }
 
-    fn next_image(&self) -> ImageId {
+    pub(crate) fn next_image(&self) -> ImageId {
         ImageId(self.images.last_key_value().map_or(1, |(id, _)| id.0 + 1))
     }
 
