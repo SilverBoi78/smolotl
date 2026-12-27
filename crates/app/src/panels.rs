@@ -1,37 +1,30 @@
-use crate::actions::{Action, keys};
-use crate::adjust::Replace;
-use crate::app::{App, Ask, Next};
+use crate::actions::Action;
+use crate::adjust::{Replace, palette_picker};
+use crate::app::{App, Next};
 use crate::canvas::color32;
 use crate::dialogs::Dialog;
 use crate::icons::Icon;
-use crate::theme;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Panel, Popup, PopupCloseBehavior, Rect, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use pixel_core::{BrushShape, Color, Command, DEFAULT_PALETTE, MAX_PALETTE, ShapeKind, Tool, Transform};
-
-const TOOLS: [(Tool, Icon, &str); 6] = [
-    (Tool::Pencil, Icon::Pencil, "Pencil"),
-    (Tool::Eraser, Icon::Eraser, "Eraser"),
-    (Tool::Fill, Icon::Fill, "Fill"),
-    (Tool::Shape, Icon::Shape, "Shape"),
-    (Tool::Select, Icon::Select, "Select"),
-    (Tool::Picker, Icon::Picker, "Pick colour"),
-];
+use pixel_core::{
+    BrushShape, Color, Combine, Command, DEFAULT_PALETTE, Density, FillStyle, MAX_PALETTE, Paint, SelectKind, Settings,
+    ShapeKind, Tool, Transform,
+};
 
 const BUTTON: f32 = 40.0;
 const SWATCH: f32 = 36.0;
 
-/// `Save (Ctrl+S)`
-pub fn tip(name: &str, action: Action) -> String {
-    match keys(action) {
-        k if k.is_empty() => name.to_owned(),
-        k => format!("{name} ({k})"),
-    }
-}
-
 impl App {
+    /// `Save (Ctrl+S)`
+    pub fn tip(&self, name: &str, action: Action) -> String {
+        match self.keymap.text(action) {
+            k if k.is_empty() => name.to_owned(),
+            k => format!("{name} ({k})"),
+        }
+    }
+
     pub fn panels(&mut self, ui: &mut Ui) {
         let t = self.theme();
         let bar = Frame::new().fill(t.panel).inner_margin(8.0);
@@ -101,7 +94,7 @@ impl App {
             t.hover
         };
         self.icon(ui, rect.center(), icon, size - 8.0, tint);
-        r.on_hover_text(action.map_or(label.to_owned(), |a| tip(label, a)))
+        r.on_hover_text(action.map_or(label.to_owned(), |a| self.tip(label, a)))
     }
 
     /// Draws an icon at the largest whole multiple of its 16 pixels that fits.
@@ -132,10 +125,14 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button("Export")
-                    .on_hover_text(tip("Export pictures, sprite sheets and GIFs", Action::Export))
+                    .on_hover_text(self.tip("Export pictures, sprite sheets and GIFs", Action::Export))
                     .clicked()
                 {
                     self.act(Action::Export);
+                }
+                let search = Action::Search;
+                if self.icon_button(ui, Icon::Search, "Find a command", Some(search), false, true, 32.0).clicked() {
+                    self.act(search);
                 }
                 let zoom = ui.button(self.canvas.zoom_text()).on_hover_text("Zoom");
                 Popup::menu(&zoom).show(|ui| {
@@ -162,7 +159,7 @@ impl App {
     }
 
     fn menu_item(&mut self, ui: &mut Ui, name: &str, action: Action) {
-        let button = match keys(action) {
+        let button = match self.keymap.text(action) {
             k if k.is_empty() => egui::Button::new(name),
             k => egui::Button::new(name).shortcut_text(k),
         };
@@ -193,9 +190,11 @@ impl App {
         self.menu_item(ui, "Canvas size…", Action::CanvasSize);
         self.menu_item(ui, "Trim empty edges", Action::Trim);
         self.menu_item(ui, "Replace colour…", Action::ReplaceColor);
+        self.menu_item(ui, "Add outline…", Action::Outline);
         ui.separator();
         let mut repeat = self.repeat;
-        let hint = tip("Shows copies all around, to check that edges join. Drawing wraps around too", Action::Repeat);
+        let hint =
+            self.tip("Shows copies all around, to check that edges join. Drawing wraps around too", Action::Repeat);
         if ui.checkbox(&mut repeat, "Repeat artwork").on_hover_text(hint).changed() {
             self.act(Action::Repeat);
         }
@@ -204,14 +203,11 @@ impl App {
             self.act(Action::Grid);
         }
         if ui.checkbox(&mut light, "Light theme").changed() {
-            self.change_prefs(|p| p.dark = !light);
-            theme::apply(ui.ctx(), !light);
+            self.act(Action::LightTheme);
         }
-        if ui.button("Keyboard and mouse").clicked() {
-            self.dialog = Some(Dialog::Shortcuts);
-        }
+        self.menu_item(ui, "Keyboard and mouse…", Action::Shortcuts);
         if ui.button(format!("About {}", crate::APP_NAME)).clicked() {
-            self.dialog = Some(Dialog::About);
+            self.act(Action::About);
         }
         ui.separator();
         self.menu_item(ui, "Quit", Action::Quit);
@@ -219,32 +215,116 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 4.0;
-        for (tool, icon, name) in TOOLS {
-            let action = Action::Tool(tool);
-            if self.icon_button(ui, icon, name, Some(action), self.tool == tool, true, BUTTON).clicked() {
-                self.act(action);
+        // A tool that is set to something special shows that.
+        let s = &self.editor.settings;
+        let pencil = match s.paint {
+            Paint::Solid => Icon::Pencil,
+            Paint::Dither => Icon::Dither,
+            Paint::Shade => Icon::Shade,
+        };
+        let fill = if s.fill == FillStyle::Gradient { Icon::Gradient } else { Icon::Fill };
+        let select = match s.select {
+            SelectKind::Rectangle => Icon::Select,
+            SelectKind::Lasso => Icon::Lasso,
+            SelectKind::SameColor => Icon::Wand,
+        };
+        for (tool, icon, name, key) in [
+            (Tool::Pencil, pencil, "Pencil", Action::Paint(Paint::Solid)),
+            (Tool::Eraser, Icon::Eraser, "Eraser", Action::Tool(Tool::Eraser)),
+            (Tool::Fill, fill, "Fill", Action::Fill(FillStyle::Solid)),
+            (Tool::Shape, Icon::Shape, "Shape", Action::Tool(Tool::Shape)),
+            (Tool::Select, select, "Select", Action::Select(SelectKind::Rectangle)),
+            (Tool::Picker, Icon::Picker, "Pick colour", Action::Tool(Tool::Picker)),
+        ] {
+            if self.icon_button(ui, icon, name, Some(key), self.tool == tool, true, BUTTON).clicked() {
+                self.act(Action::Tool(tool));
             }
+        }
+    }
+
+    /// Buttons of which the chosen one is marked.
+    fn icon_choice<T: PartialEq + Copy>(
+        &mut self,
+        ui: &mut Ui,
+        choices: &[(T, Icon, &str, Option<Action>)],
+        value: fn(&mut Settings) -> &mut T,
+    ) {
+        for &(this, icon, name, action) in choices {
+            let chosen = *value(&mut self.editor.settings) == this;
+            if self.icon_button(ui, icon, name, action, chosen, true, 26.0).clicked() {
+                *value(&mut self.editor.settings) = this;
+            }
+        }
+    }
+
+    fn icon_toggle(&mut self, ui: &mut Ui, icon: Icon, name: &str, action: Action, on: bool) {
+        if self.icon_button(ui, icon, name, Some(action), on, true, 26.0).clicked() {
+            self.act(action);
         }
     }
 
     /// Only what the current tool can use.
     fn options(&mut self, ui: &mut Ui) {
-        let dim = self.theme().dim;
+        ui.spacing_mut().item_spacing.x = 4.0;
         match self.tool {
-            Tool::Pencil | Tool::Eraser => {
-                self.size_option(ui);
-                let s = &mut self.editor.settings;
-                if s.size == 1 {
-                    ui.checkbox(&mut s.pixel_perfect, "Pixel-perfect")
-                        .on_hover_text("Removes extra corner pixels, so thin curves look clean");
-                } else {
-                    ui.selectable_value(&mut s.brush, BrushShape::Round, "Round");
-                    ui.selectable_value(&mut s.brush, BrushShape::Square, "Square");
+            Tool::Pencil => {
+                self.icon_choice(
+                    ui,
+                    &[
+                        (Paint::Solid, Icon::Pencil, "Plain colour", Some(Action::Paint(Paint::Solid))),
+                        (Paint::Dither, Icon::Dither, "Dither: paint a pattern", Some(Action::Paint(Paint::Dither))),
+                        (
+                            Paint::Shade,
+                            Icon::Shade,
+                            "Shade: make pixels lighter or darker, using the palette",
+                            Some(Action::Paint(Paint::Shade)),
+                        ),
+                    ],
+                    |s| &mut s.paint,
+                );
+                ui.separator();
+                match self.editor.settings.paint {
+                    Paint::Solid => {}
+                    Paint::Dither => self.density_option(ui),
+                    Paint::Shade => {
+                        let s = &mut self.editor.settings;
+                        let hint = "The right button does the opposite";
+                        ui.selectable_value(&mut s.lighten, false, "Darker").on_hover_text(hint);
+                        ui.selectable_value(&mut s.lighten, true, "Lighter").on_hover_text(hint);
+                        ui.separator();
+                    }
                 }
+                self.brush_option(ui);
+                self.mirror_option(ui);
+            }
+            Tool::Eraser => {
+                self.brush_option(ui);
+                self.mirror_option(ui);
             }
             Tool::Fill => {
+                self.icon_choice(
+                    ui,
+                    &[
+                        (FillStyle::Solid, Icon::Fill, "Plain colour", Some(Action::Fill(FillStyle::Solid))),
+                        (FillStyle::Dither, Icon::Dither, "Dither", Some(Action::Fill(FillStyle::Dither))),
+                        (FillStyle::Gradient, Icon::Gradient, "Gradient", Some(Action::Fill(FillStyle::Gradient))),
+                    ],
+                    |s| &mut s.fill,
+                );
+                ui.separator();
+                match self.editor.settings.fill {
+                    FillStyle::Solid => {}
+                    FillStyle::Dither => self.density_option(ui),
+                    FillStyle::Gradient => {
+                        self.gradient_option(ui);
+                        ui.separator();
+                    }
+                }
                 ui.checkbox(&mut self.editor.settings.fill_connected, "Connected area only")
-                    .on_hover_text("Off: replaces this colour everywhere");
+                    .on_hover_text("Off: covers this colour everywhere");
+                if self.editor.settings.fill != FillStyle::Gradient {
+                    self.mirror_option(ui);
+                }
             }
             Tool::Shape => {
                 let s = &mut self.editor.settings;
@@ -257,54 +337,151 @@ impl App {
                 if s.shape == ShapeKind::Line || !s.shape_filled {
                     self.size_option(ui);
                 }
+                self.mirror_option(ui);
             }
-            Tool::Select => match self.editor.selection() {
-                Some(r) => {
-                    ui.label(format!("{} × {}", r.w, r.h));
-                    for (name, action) in [
-                        ("Copy", Action::Copy),
-                        ("Cut", Action::Cut),
-                        ("Paste", Action::Paste),
-                        ("Clear", Action::Delete),
-                        ("Deselect", Action::Escape),
-                    ] {
-                        if ui.button(name).on_hover_text(tip(name, action)).clicked() {
-                            self.act(action);
-                        }
-                    }
-                    for (icon, name, action) in [
-                        (Icon::FlipHorizontal, "Flip left to right", Action::Transform(Transform::FlipHorizontal)),
-                        (Icon::FlipVertical, "Flip upside down", Action::Transform(Transform::FlipVertical)),
-                        (Icon::Rotate, "Turn a quarter", Action::Transform(Transform::Rotate)),
-                        (Icon::Crop, "Crop canvas to selection", Action::Crop),
-                    ] {
-                        if self.icon_button(ui, icon, name, Some(action), false, true, 26.0).clicked() {
-                            self.act(action);
-                        }
-                    }
-                }
-                None => {
-                    ui.colored_label(dim, "Drag to select, then drag the selection to move it");
-                    for (name, action) in [("Select all", Action::SelectAll), ("Paste", Action::Paste)] {
-                        if ui.button(name).on_hover_text(tip(name, action)).clicked() {
-                            self.act(action);
-                        }
-                    }
-                }
-            },
+            Tool::Select => self.select_options(ui),
             Tool::Picker => {
-                ui.colored_label(dim, "Click the artwork to use one of its colours");
+                ui.colored_label(self.theme().dim, "Click the artwork to use one of its colours");
             }
         }
     }
 
+    fn density_option(&mut self, ui: &mut Ui) {
+        self.icon_choice(
+            ui,
+            &[
+                (Density::Light, Icon::DitherLight, "A quarter of the pixels", None),
+                (Density::Half, Icon::DitherHalf, "Half of the pixels", None),
+                (Density::Heavy, Icon::DitherHeavy, "Three quarters of the pixels", None),
+            ],
+            |s| &mut s.density,
+        );
+        ui.separator();
+    }
+
+    fn brush_option(&mut self, ui: &mut Ui) {
+        if self.editor.settings.stamp.is_some() {
+            let s = &mut self.editor.settings;
+            ui.checkbox(&mut s.stamp_tinted, "My colour")
+                .on_hover_text("Paint the brush's shape in the current colour");
+            ui.checkbox(&mut s.stamp_apart, "Apart").on_hover_text("Leave room between copies, so they do not smear");
+            if ui.button("Normal brush").clicked() {
+                self.act(Action::DropBrush);
+            }
+            return;
+        }
+        self.size_option(ui);
+        if self.editor.settings.size == 1 {
+            let on = self.editor.settings.pixel_perfect;
+            let name = "Pixel-perfect: removes extra corner pixels, so thin curves look clean";
+            if self.icon_button(ui, Icon::PixelPerfect, name, None, on, true, 26.0).clicked() {
+                self.editor.settings.pixel_perfect = !on;
+            }
+        } else {
+            self.icon_choice(
+                ui,
+                &[
+                    (BrushShape::Round, Icon::BrushRound, "Round", None),
+                    (BrushShape::Square, Icon::BrushSquare, "Square", None),
+                ],
+                |s| &mut s.brush,
+            );
+        }
+    }
+
+    fn mirror_option(&mut self, ui: &mut Ui) {
+        ui.separator();
+        let (x, y) = (self.editor.settings.mirror_x, self.editor.settings.mirror_y);
+        self.icon_toggle(ui, Icon::MirrorX, "Mirror left and right", Action::MirrorX, x);
+        self.icon_toggle(ui, Icon::MirrorY, "Mirror top and bottom", Action::MirrorY, y);
+    }
+
+    fn gradient_option(&mut self, ui: &mut Ui) {
+        ui.label("To");
+        let mut second = self.editor.settings.second;
+        let label =
+            if second.a == 0 { "Gradient to nothing".into() } else { format!("Gradient to {}", second.to_hex()) };
+        let swatch = self.swatch(ui, second, &label, false, Vec2::splat(26.0));
+        Popup::from_toggle_button_response(&swatch).show(|ui| {
+            palette_picker(ui, self, &mut second);
+            if ui.selectable_label(second.a == 0, "Nothing (fade out)").clicked() {
+                second = Color::CLEAR;
+            }
+        });
+        self.editor.settings.second = second;
+        ui.checkbox(&mut self.editor.settings.smooth, "Smooth")
+            .on_hover_text("Uses in-between colours instead of a dither pattern");
+    }
+
+    fn select_options(&mut self, ui: &mut Ui) {
+        self.icon_choice(
+            ui,
+            &[
+                (SelectKind::Rectangle, Icon::Select, "Rectangle", Some(Action::Select(SelectKind::Rectangle))),
+                (SelectKind::Lasso, Icon::Lasso, "Free shape", Some(Action::Select(SelectKind::Lasso))),
+                (SelectKind::SameColor, Icon::Wand, "Same colour", Some(Action::Select(SelectKind::SameColor))),
+            ],
+            |s| &mut s.select,
+        );
+        ui.separator();
+        for (icon, name, how) in [
+            (Icon::Plus, "Add to selection (Shift)", Combine::Add),
+            (Icon::Minus, "Take away from selection (Ctrl)", Combine::Subtract),
+        ] {
+            let on = self.editor.settings.combine == how;
+            if self.icon_button(ui, icon, name, None, on, true, 26.0).clicked() {
+                self.editor.settings.combine = if on { Combine::Replace } else { how };
+            }
+        }
+        if self.editor.settings.select == SelectKind::SameColor {
+            ui.checkbox(&mut self.editor.settings.fill_connected, "Connected")
+                .on_hover_text("Off: this colour everywhere");
+        }
+        ui.separator();
+        let Some(area) = self.editor.selection() else {
+            for (name, action) in [("Select all", Action::SelectAll), ("Paste", Action::Paste)] {
+                if ui.button(name).on_hover_text(self.tip(name, action)).clicked() {
+                    self.act(action);
+                }
+            }
+            return;
+        };
+        for (icon, name, action) in [
+            (Icon::FlipHorizontal, "Flip left to right", Action::Transform(Transform::FlipHorizontal)),
+            (Icon::FlipVertical, "Flip upside down", Action::Transform(Transform::FlipVertical)),
+            (Icon::Rotate, "Turn a quarter", Action::Transform(Transform::Rotate)),
+            (Icon::Crop, "Crop canvas to selection", Action::Crop),
+        ] {
+            self.icon_toggle(ui, icon, name, action, false);
+        }
+        let more = self.icon_button(ui, Icon::More, "More for the selection", None, false, true, 26.0);
+        Popup::menu(&more).show(|ui| {
+            ui.set_min_width(200.0);
+            for (name, action) in [
+                ("Copy", Action::Copy),
+                ("Cut", Action::Cut),
+                ("Paste", Action::Paste),
+                ("Clear", Action::Delete),
+                ("Invert", Action::InvertSelection),
+                ("Make a brush", Action::TakeBrush),
+                ("Add outline…", Action::Outline),
+            ] {
+                self.menu_item(ui, name, action);
+            }
+        });
+        if ui.button("Deselect").on_hover_text("Deselect (Esc)").clicked() {
+            self.act(Action::Escape);
+        }
+        ui.colored_label(self.theme().dim, format!("{} × {}", area.w, area.h));
+    }
+
     fn size_option(&mut self, ui: &mut Ui) {
         ui.label("Size");
-        if ui.button("−").on_hover_text(tip("Smaller", Action::Smaller)).clicked() {
+        if ui.button("−").on_hover_text(self.tip("Smaller", Action::Smaller)).clicked() {
             self.act(Action::Smaller);
         }
         ui.label(self.editor.settings.size.to_string());
-        if ui.button("+").on_hover_text(tip("Bigger", Action::Bigger)).clicked() {
+        if ui.button("+").on_hover_text(self.tip("Bigger", Action::Bigger)).clicked() {
             self.act(Action::Bigger);
         }
     }
@@ -396,15 +573,15 @@ impl App {
             .on_hover_text("GIMP, hex, JASC, Paint.NET or PNG, as found on lospec.com")
             .clicked()
         {
-            self.ask = Some(Ask::OpenPalette);
+            self.act(Action::OpenPalette);
         }
         if ui.button("Save palette…").clicked() {
-            self.ask = Some(Ask::SavePalette);
+            self.act(Action::SavePalette);
         }
         ui.separator();
         let drawn = !self.editor.doc().images.is_empty();
         if ui.add_enabled(drawn, egui::Button::new("Use this artwork's colours")).clicked() {
-            self.edit(Command::SetPalette(self.editor.doc().used_colors()));
+            self.act(Action::ArtworkPalette);
         }
         if ui.button("Use the default palette").clicked() {
             self.edit(Command::SetPalette(DEFAULT_PALETTE.to_vec()));

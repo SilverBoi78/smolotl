@@ -1,6 +1,7 @@
 //! 16×16 icons. `#` is drawn, anything else is clear.
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+use pixel_core::{Density, Point};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
@@ -23,9 +24,25 @@ pub enum Icon {
     Rotate,
     Crop,
     More,
+    Lasso,
+    Wand,
+    Gradient,
+    Dither,
+    Shade,
+    Minus,
+    Stamp,
+    PixelPerfect,
+    MirrorX,
+    MirrorY,
+    BrushRound,
+    BrushSquare,
+    DitherLight,
+    DitherHalf,
+    DitherHeavy,
+    Search,
 }
 
-const ALL: [Icon; 19] = [
+const ALL: [Icon; 35] = [
     Icon::Pencil,
     Icon::Eraser,
     Icon::Fill,
@@ -45,6 +62,22 @@ const ALL: [Icon; 19] = [
     Icon::Rotate,
     Icon::Crop,
     Icon::More,
+    Icon::Lasso,
+    Icon::Wand,
+    Icon::Gradient,
+    Icon::Dither,
+    Icon::Shade,
+    Icon::Minus,
+    Icon::Stamp,
+    Icon::PixelPerfect,
+    Icon::MirrorX,
+    Icon::MirrorY,
+    Icon::BrushRound,
+    Icon::BrushSquare,
+    Icon::DitherLight,
+    Icon::DitherHalf,
+    Icon::DitherHeavy,
+    Icon::Search,
 ];
 
 type Art = [&'static str; 16];
@@ -377,14 +410,184 @@ fn art(icon: Icon) -> Art {
             "................",
             "................",
         ],
+        Icon::Lasso => [
+            "................",
+            ".....#####......",
+            "...##.....##....",
+            "..#.........#...",
+            ".#...........#..",
+            ".#...........#..",
+            ".#...........#..",
+            "..#.........#...",
+            "...##.....##....",
+            "..#..#####......",
+            ".#.#............",
+            ".#.#............",
+            "..#.............",
+            "..#.............",
+            "...##...........",
+            "................",
+        ],
+        Icon::Wand => [
+            "................",
+            "..........#.....",
+            "..........#.....",
+            ".......#..#..#..",
+            "........#...#...",
+            "................",
+            "......###.#.###.",
+            "......##........",
+            ".....###.#..#...",
+            "....###..#...#..",
+            "...###...#......",
+            "..###....#......",
+            ".###............",
+            ".##.............",
+            "................",
+            "................",
+        ],
+        Icon::Minus => [
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "..############..",
+            "..############..",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+            "................",
+        ],
+        Icon::Stamp => [
+            "................",
+            "......####......",
+            ".....######.....",
+            ".....######.....",
+            ".....######.....",
+            "......####......",
+            ".......##.......",
+            ".......##.......",
+            "......####......",
+            "...##########...",
+            "..############..",
+            "..############..",
+            "................",
+            "..############..",
+            "................",
+            "................",
+        ],
+        Icon::PixelPerfect => [
+            "................",
+            ".............##.",
+            ".............##.",
+            "...........##...",
+            "...........##...",
+            ".........##.....",
+            ".........##.....",
+            ".......##.......",
+            ".......##.......",
+            ".....##.........",
+            ".....##.........",
+            "...##...........",
+            "...##...........",
+            ".##.............",
+            ".##.............",
+            "................",
+        ],
+        Icon::MirrorX => [
+            ".......##.......",
+            ".......##.......",
+            "................",
+            ".......##.......",
+            "..###..##..###..",
+            "..###......###..",
+            ".####..##..####.",
+            ".####..##..####.",
+            ".####......####.",
+            "..###..##..###..",
+            "..###..##..###..",
+            "................",
+            ".......##.......",
+            ".......##.......",
+            "................",
+            ".......##.......",
+        ],
+        Icon::MirrorY => [
+            "................",
+            "......###.......",
+            "....#######.....",
+            "....#######.....",
+            "....#######.....",
+            "................",
+            "................",
+            "##.##.##.##.##.#",
+            "##.##.##.##.##.#",
+            "................",
+            "................",
+            "....#######.....",
+            "....#######.....",
+            "....#######.....",
+            "......###.......",
+            "................",
+        ],
+        Icon::Search => [
+            "................",
+            "....#####.......",
+            "...#.....#......",
+            "..#.......#.....",
+            ".#.........#....",
+            ".#.........#....",
+            ".#.........#....",
+            ".#.........#....",
+            "..#.......#.....",
+            "...#.....###....",
+            "....#####.###...",
+            "...........###..",
+            "............###.",
+            ".............##.",
+            "................",
+            "................",
+        ],
+        _ => unreachable!("drawn by `computed`"),
     }
 }
 
+/// Icons that are easier to describe than to draw.
+fn computed(icon: Icon, x: i32, y: i32) -> Option<bool> {
+    // Patterns are shown in cells of 2×2, within a margin of 2.
+    let cell = Point { x: (x - 2).div_euclid(2), y: (y - 2).div_euclid(2) };
+    let inside = (2..14).contains(&x) && (2..14).contains(&y);
+    let edge = inside && [2, 13].iter().any(|e| x == *e || y == *e);
+    // Distance from the middle, in half pixels.
+    let (dx, dy) = (2 * x - 15, 2 * y - 15);
+    let round = dx * dx + dy * dy;
+    Some(match icon {
+        Icon::Gradient => edge || (inside && (x - 2) * 4 < 44 - 4 * [0, 6, 3, 9][((x + 2 * y) % 4) as usize]),
+        Icon::Dither => inside && (cell.x + cell.y) % 2 == 0,
+        Icon::DitherLight => inside && Density::Light.paints(cell),
+        Icon::DitherHalf => inside && Density::Half.paints(cell),
+        Icon::DitherHeavy => inside && Density::Heavy.paints(cell),
+        Icon::Shade => round <= 170 && (round >= 120 || dx > 0),
+        Icon::BrushRound => round <= 110,
+        Icon::BrushSquare => (3..13).contains(&x) && (3..13).contains(&y),
+        _ => return None,
+    })
+}
+
 fn image(icon: Icon) -> ColorImage {
-    let pixels = art(icon).into_iter().flat_map(|row| {
-        let row: Vec<char> = if icon == Icon::Redo { row.chars().rev().collect() } else { row.chars().collect() };
-        row.into_iter().map(|c| if c == '#' { Color32::WHITE } else { Color32::TRANSPARENT })
-    });
+    let drawn = |x: i32, y: i32| {
+        computed(icon, x, y).unwrap_or_else(|| {
+            let x = if icon == Icon::Redo { 15 - x } else { x };
+            art(icon)[y as usize].as_bytes()[x as usize] == b'#'
+        })
+    };
+    let pixels = (0..256).map(|i| if drawn(i % 16, i / 16) { Color32::WHITE } else { Color32::TRANSPARENT });
     ColorImage::new([16, 16], pixels.collect())
 }
 
@@ -402,5 +605,5 @@ impl Icons {
 
 #[test]
 fn icons_are_16_by_16() {
-    ALL.iter().for_each(|&i| assert!(art(i).iter().all(|row| row.len() == 16), "{i:?}"));
+    ALL.iter().for_each(|&i| assert!(computed(i, 0, 0).is_some() || art(i).iter().all(|row| row.len() == 16), "{i:?}"));
 }

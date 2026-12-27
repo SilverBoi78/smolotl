@@ -18,8 +18,11 @@ You can also give it a project or PNG to open: `cargo run --release -- picture.p
 
 ## What works
 
-- Pencil with pixel-perfect lines, eraser, fill, lines, rectangles, ellipses, selection and colour picker
-- Layers with opacity, and selections that move, flip and turn
+- Pencil with pixel-perfect lines, eraser, fill, lines, rectangles, ellipses and colour picker
+- Dithering, gradients, and a shading brush that follows your palette
+- Mirrored drawing, automatic outlines, and brushes made from your own artwork
+- Selecting by rectangle, by hand or by colour, then moving, stretching, turning and flipping
+- Layers with opacity
 - Animation: frames with their own timing, onion skin, playback, named tags, and drawings shared between frames
 - Undo for everything that changes the artwork
 - Copy and paste, also with other programs
@@ -31,7 +34,7 @@ You can also give it a project or PNG to open: `cargo run --release -- picture.p
 - Automatic backups of unsaved work, offered again after a crash
 - Dark and light themes
 
-All shortcuts are in the menu under *Keyboard and mouse*.
+Press `Ctrl+K` to find any command by typing. All shortcuts are in the menu under *Keyboard and mouse*, where you can change them.
 
 ## Project files
 
@@ -49,10 +52,10 @@ A `.smolotl` file is a zip with a readable `manifest.json` and ordinary PNGs. If
 
 Before sending a change: `cargo fmt --all`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 
-To save pictures of the interface: `PIXEL_SHOTS=some/folder cargo test -p smolotl shots`
+To save pictures of the interface: `PIXEL_SHOTS=some/folder cargo test -p smolotl`
 
 ## Licence
 
-The program (`crates/app`) is [GPL-3.0-or-later](LICENSE-GPL). `crates/core` and `crates/io` are [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer, so other tools and games can read the files.
+The program (`crates/app`) is [GPL-3.0-or-later](LICENSE). `crates/core` and `crates/io` are [MIT](crates/core/LICENSE-MIT) or [Apache-2.0](crates/core/LICENSE-APACHE), whichever you prefer, so other tools and games can read the files.
 
 The default palette is Sweetie 16 by GrafxKid.

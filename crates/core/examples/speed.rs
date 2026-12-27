@@ -1,7 +1,7 @@
 //! How long one step of a brush stroke takes on large, layered artwork.
 //! `cargo run --release -p pixel-core --example speed`
 
-use pixel_core::{Color, Compositor, Document, Editor, Layer, LayerId, Point, Settings, Tool};
+use pixel_core::{Color, Command, Compositor, Document, Editor, Layer, LayerId, Point, Settings, Tool};
 use std::time::Instant;
 
 fn main() {
@@ -43,5 +43,22 @@ fn main() {
             "{side}×{side}, {layers} layers: whole picture {whole:.1?}, stroke step median {:.2?}, slowest {:.2?}, release {release:.2?}",
             times[100], times[199]
         );
+        turn(editor);
     }
+}
+
+/// One step of turning everything on a layer, by dragging the handle.
+fn turn(mut editor: Editor) {
+    editor.run(Command::SelectAll);
+    let (area, _) = editor.begin_transform(true).unwrap();
+    let mut times: Vec<_> = (1..=9)
+        .map(|i| {
+            let start = Instant::now();
+            editor.set_transform(area, i as f32 * 0.1);
+            start.elapsed()
+        })
+        .collect();
+    let first = times[0];
+    times.sort();
+    println!("    turning it all: first step {first:.1?}, median {:.1?}", times[4]);
 }

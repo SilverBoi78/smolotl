@@ -1,6 +1,6 @@
 # Smolotl: plan
 
-Status: Milestone 2 is being finished (2026-12-27). The mascot is an axolotl, kept in `assets/mascot.smolotl`. The name is set in `crates/io/src/lib.rs`; the package in `crates/app`, CI, the mascot file, README and MIT licence follow it.
+Status: feature work before the first release (2026-12-27). Next: layers and animation. The mascot is an axolotl, kept in `assets/mascot.smolotl`. The name is set in `crates/io/src/lib.rs`; the package in `crates/app`, CI, the mascot file, README and MIT licences follow it.
 
 ## 1. What we are building
 
@@ -117,9 +117,9 @@ crates/
 
 ## 5. Milestones
 
-Each one ends with something usable. The order is chosen to remove risk early.
+Each one ends with something usable. Decided 2026-12-27: the first public release waits until milestones 1 to 6 are done, so that it is rich in features.
 
-### 0. Prove the risky parts (pen work moved to Milestone 3)
+### 0. Prove the risky parts (pen work moved to Milestone 6)
 
 Decided 2026-12-27: pens and tablets are an extra and come later. The theme and speed questions are answered by the app itself.
 
@@ -133,15 +133,15 @@ The Android question has a working prototype in [`prototypes/tablet-link`](proto
 
 **Done when:** a pressure-sensitive line can be drawn on both systems, and the UI and input choices are written down.
 
-### 1. Draw a sprite (in progress)
+### 1. Draw a sprite (built)
 
-Built: everything below, in `crates/`. Still to do: try it by hand on Linux and Windows, run CI once the project is on GitHub, and watch a new user use it.
+Built: everything below, in `crates/`. Still to do: try it by hand on Linux and Windows, and watch a new user use it.
 
 Canvas, zoom and pan; the six tools with pixel-perfect lines; palette; undo/redo; project save and load; PNG import and export; autosave; theme and icons; Linux and Windows builds from CI.
 
 **Done when:** a new user draws and exports a 32×32 sprite without help.
 
-### 2. Animate → first public release (0.1) (in progress)
+### 2. Animate (built)
 
 Built: everything below. An exported sprite sheet plays correctly in Godot 4.8 through a small script that reads its JSON (checked 2026-12-27). Still to do: the same in Bevy, and use it by hand on Linux and Windows.
 
@@ -149,18 +149,26 @@ Layers with opacity and visibility; timeline, onion skin, playback, tags, linked
 
 **Done when:** a walk cycle made here plays in Godot and Bevy.
 
-### 3. Tablet drawing (0.2)
+### 3. Drawing tools and commands (built)
+Mirrored drawing; selecting freely and by colour, adding and taking away; stretching and turning a selection; dithering, gradients and a shading brush that follows the palette; brushes made from artwork; automatic outlines; `Ctrl+K` and changeable shortcuts.
+
+Still to do: use it by hand.
+
+### 4. Layers and animation
+Layer groups, clipping masks and blend modes; editing several frames at once; reference images; several files in tabs.
+
+### 5. Game features
+Tilesets and tilemaps, later with edges that join by themselves; palette swaps and indexed colour; hitboxes and pivots, exported with the sheet; `.aseprite` import; command-line export.
+
+### 6. Tablet drawing → first public release (0.1)
 QR pairing, pen drawing, finger pan/zoom, reconnect after dropouts, and pen settings for both plugged-in and Android tablets.
 
 **Done when:** a full sprite can be drawn from the tablet without touching the mouse.
 
-### 4. Game features (0.3)
-Indexed colour and palette swaps; `.aseprite` import; tilesets and tilemaps with seamless preview; symmetry; dithering, shading and custom brushes; command-line export; `Ctrl+K` and rebindable keys if not already in.
-
-### 5. Version 1.0
+### 7. Version 1.0
 Accessibility pass, translations, user guide, file format frozen with a compatibility promise, performance and crash fixes.
 
-**After 1.0, by demand:** Android app, scripting/plugins, `.aseprite` export, auto-tiling, reference images, normal maps.
+**After 1.0, by demand:** Android app, scripting/plugins, `.aseprite` export, normal maps.
 
 ## 6. Quality
 
@@ -180,11 +188,11 @@ Accessibility pass, translations, user guide, file format frozen with a compatib
 
 | Risk | Response |
 |---|---|
-| Pen input on Linux | Milestone 0 comes first. X11 pressure may ship later than Wayland. |
+| Pen input on Linux | Its own milestone, before the first release. X11 pressure may ship later than Wayland. |
 | Feature creep makes it overwhelming | The placement rules in section 2; not-planned list in section 1. |
 | egui looks like egui | Test the theme in Milestone 0, before building the full UI. |
 | Lost artwork | Atomic saves, autosave and format tests from Milestone 1. |
-| Too similar to Pixelorama | Tablet drawing comes straight after the first release. |
+| Too similar to Pixelorama | Tablet drawing is part of the first release. |
 
 ## 9. Decisions (2026-12-27)
 
@@ -193,4 +201,4 @@ Accessibility pass, translations, user guide, file format frozen with a compatib
 - **Audience:** the public, from day one.
 - **Test hardware:** Samsung Android tablets.
 
-Still open: the name, and access to a plug-in pen tablet and a Windows PC for testing.
+Still open: access to a plug-in pen tablet and a Windows PC for testing.

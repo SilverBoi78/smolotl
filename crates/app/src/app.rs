@@ -1,5 +1,5 @@
-use crate::actions::{self, Action};
-use crate::adjust::{CanvasSize, Replace};
+use crate::actions::{Action, Keymap};
+use crate::adjust::{CanvasSize, Outline, Replace};
 use crate::canvas::{Canvas, Refused, View};
 use crate::clipboard::Clipboard;
 use crate::dialogs::Dialog;
@@ -12,7 +12,7 @@ use crate::settings::{Folders, Preferences};
 use crate::theme::{self, Theme};
 use crate::thumbs::Thumbs;
 use eframe::egui;
-use pixel_core::{Command, Document, Editor, FrameId, LayerId, MAX_BRUSH, Tool};
+use pixel_core::{Command, Document, Editor, FrameId, LayerId, MAX_BRUSH, MAX_STAMP, Paint, Tool};
 use pixel_io::EXTENSION;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -69,6 +69,7 @@ pub struct App {
     /// Choices of the last export.
     pub export: Export,
     pub prefs: Preferences,
+    pub keymap: Keymap,
     pub dialog: Option<Dialog>,
     pub recovery: Recovery,
     pub clipboard: Clipboard,
@@ -89,6 +90,8 @@ pub struct App {
     asking: bool,
     title: String,
     pub quitting: bool,
+    /// The theme changed and has to be applied.
+    pub retheme: bool,
     /// Time of the current frame, in seconds.
     now: f64,
 }
@@ -111,6 +114,7 @@ impl App {
             renaming: None,
             rename_focused: false,
             export: Export::default(),
+            keymap: Keymap::new(&prefs.keys),
             prefs,
             dialog: None,
             recovery: Recovery::start(&folders.data.join("recovery")),
@@ -127,6 +131,7 @@ impl App {
             asking: false,
             title: String::new(),
             quitting: false,
+            retheme: false,
             now: 0.0,
         };
         if let Some(file) = file {
@@ -147,6 +152,7 @@ impl App {
         let old = self.prefs.clone();
         change(&mut self.prefs);
         if self.prefs != old {
+            self.keymap = Keymap::new(&self.prefs.keys);
             self.prefs.save(&self.folders);
         }
     }
@@ -163,7 +169,18 @@ impl App {
 
     pub fn act(&mut self, action: Action) {
         // Only looking around leaves the preview running.
-        let looking = matches!(action, Action::ZoomIn | Action::ZoomOut | Action::Fit | Action::Grid | Action::Repeat);
+        let looking = matches!(
+            action,
+            Action::ZoomIn
+                | Action::ZoomOut
+                | Action::Fit
+                | Action::Grid
+                | Action::Repeat
+                | Action::Search
+                | Action::LightTheme
+                | Action::Shortcuts
+                | Action::About
+        );
         let was_playing = !looking && self.playback.take().is_some();
         match action {
             Action::Escape if was_playing => {}
@@ -193,6 +210,56 @@ impl App {
                 self.editor.release();
                 self.editor.settings.wrap = self.repeat;
                 self.canvas.fit();
+            }
+            Action::Search => self.dialog = Some(Dialog::Search { text: String::new(), at: 0 }),
+            Action::Shortcuts => self.dialog = Some(Dialog::Shortcuts { choosing: None, note: String::new() }),
+            Action::About => self.dialog = Some(Dialog::About),
+            Action::LightTheme => {
+                self.change_prefs(|p| p.dark = !p.dark);
+                self.retheme = true;
+            }
+            Action::Outline => self.dialog = Some(Dialog::Outline(Outline::new(self.editor.settings.color))),
+            Action::OpenPalette => self.ask = Some(Ask::OpenPalette),
+            Action::SavePalette => self.ask = Some(Ask::SavePalette),
+            Action::ArtworkPalette => {
+                let used = self.editor.doc().used_colors();
+                if used.is_empty() { self.say("Nothing is drawn yet") } else { self.edit(Command::SetPalette(used)) }
+            }
+            Action::AddLayer => self.edit(Command::AddLayer),
+            Action::DuplicateLayer => self.edit(Command::DuplicateLayer),
+            Action::DeleteLayer => self.edit(Command::RemoveLayer),
+            Action::EmptyFrame => self.edit(Command::AddFrame { copy: false }),
+            Action::DeleteFrame => self.edit(Command::RemoveFrame),
+            Action::NewTag => self.dialog = Some(self.new_tag()),
+            Action::Paint(paint) => {
+                self.editor.settings.paint = paint;
+                self.tool = Tool::Pencil;
+            }
+            Action::Fill(style) => {
+                self.editor.settings.fill = style;
+                self.tool = Tool::Fill;
+            }
+            Action::Shape(shape) => {
+                self.editor.settings.shape = shape;
+                self.tool = Tool::Shape;
+            }
+            Action::Select(kind) => {
+                self.editor.settings.select = kind;
+                self.tool = Tool::Select;
+            }
+            Action::MirrorX => self.editor.settings.mirror_x ^= true,
+            Action::MirrorY => self.editor.settings.mirror_y ^= true,
+            Action::TakeBrush if self.editor.take_brush() => {
+                self.editor.settings.stamp_tinted = false;
+                self.act(Action::Escape);
+                self.act(Action::Paint(Paint::Solid));
+                self.say("This is your brush now");
+            }
+            Action::TakeBrush => self.say(format!("Select a drawing of up to {MAX_STAMP} × {MAX_STAMP} pixels first")),
+            Action::DropBrush => self.editor.settings.stamp = None,
+            Action::InvertSelection => {
+                self.editor.run(Command::InvertSelection);
+                self.tool = Tool::Select;
             }
             Action::Tool(tool) => self.tool = tool,
             Action::Smaller => self.editor.settings.size = (self.editor.settings.size - 1).max(1),
@@ -264,7 +331,8 @@ impl App {
         let settings = self.editor.settings.clone();
         self.editor = Editor::new(doc);
         // Tools stay as they were, but the colour comes from the new palette.
-        self.editor.settings = pixel_core::Settings { color: self.editor.settings.color, ..settings };
+        self.editor.settings =
+            pixel_core::Settings { color: self.editor.settings.color, second: self.editor.settings.second, ..settings };
         self.saved = Some(self.editor.revision());
         (self.path, self.name) = (path, name);
         self.canvas.fit();
@@ -406,7 +474,7 @@ impl App {
         {
             return;
         }
-        for action in ctx.input_mut(actions::take_pressed) {
+        for action in ctx.input_mut(|i| self.keymap.take_pressed(i)) {
             // Mid-stroke, only cancelling makes sense.
             if !self.editor.is_drawing() || action == Action::Escape {
                 self.act(action);
@@ -474,6 +542,9 @@ impl eframe::App for App {
             self.request(Next::Quit);
         }
         self.now = ctx.input(|i| i.time);
+        if std::mem::take(&mut self.retheme) {
+            theme::apply(&ctx, self.prefs.dark);
+        }
         self.housekeeping(&ctx);
         self.keyboard(&ctx);
         self.playing = self.playback.as_mut().map(|p| {

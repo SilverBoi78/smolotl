@@ -1,5 +1,5 @@
-use crate::actions::{MOUSE_HELP, SHORTCUTS, key_text};
-use crate::adjust::{CanvasSize, Replace, SheetImport, choice};
+use crate::actions::Action;
+use crate::adjust::{CanvasSize, Outline, Replace, SheetImport, choice};
 use crate::app::{App, Next};
 use crate::export::Export;
 use eframe::egui::{self, DragValue, Key, RichText};
@@ -13,6 +13,7 @@ pub enum Dialog {
     Export(Export),
     Size(CanvasSize),
     Replace(Replace),
+    Outline(Outline),
     Sheet(SheetImport),
     About,
     /// Frame numbers count from 1.
@@ -28,7 +29,16 @@ pub enum Dialog {
         title: String,
         text: String,
     },
-    Shortcuts,
+    /// Entry whose new keys are awaited, and what the last change did.
+    Shortcuts {
+        choosing: Option<&'static str>,
+        note: String,
+    },
+    Search {
+        text: String,
+        /// Position in the list.
+        at: usize,
+    },
 }
 
 /// What a dialog asks the app to do when it closes.
@@ -40,6 +50,7 @@ enum Outcome {
     Export(Export),
     SaveTag,
     Run(Command),
+    Act(Action),
     Replace,
     Import,
     RemoveTag(usize),
@@ -52,7 +63,13 @@ impl App {
         let name = self.name.clone();
         let doc = self.editor.doc().clone();
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20.0);
-        let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).show(ctx, |ui| {
+        let mut modal = egui::Modal::new(egui::Id::unique("dialog")).frame(frame);
+        if matches!(dialog, Dialog::Search { .. }) {
+            // Near the top, so that it does not jump as the list gets shorter.
+            let area = egui::Modal::default_area(egui::Id::unique("search"));
+            modal = modal.area(area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0)));
+        }
+        let modal = modal.show(ctx, |ui| {
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
             // The main button is first, and Enter presses it.
             let main = |ui: &mut egui::Ui, text: &str| {
@@ -180,38 +197,17 @@ impl App {
                     ui.add_space(8.0);
                     main(ui, "OK").then_some(Outcome::Close)
                 }
-                Dialog::Shortcuts => {
-                    ui.heading("Keyboard and mouse");
-                    let room = ui.ctx().content_rect().height() - 140.0;
-                    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            let named: Vec<_> = SHORTCUTS
-                                .iter()
-                                .filter(|s| !s.1.is_empty())
-                                .map(|s| (s.1, key_text(s.2, s.3)))
-                                .collect();
-                            for (i, part) in named.chunks(named.len().div_ceil(2)).enumerate() {
-                                egui::Grid::new(i).min_row_height(0.0).spacing([16.0, 5.0]).show(ui, |ui| {
-                                    for (what, keys) in part {
-                                        ui.colored_label(t.accent, keys);
-                                        ui.label(*what);
-                                        ui.end_row();
-                                    }
-                                });
-                                ui.add_space(16.0);
-                            }
-                        });
-                        ui.separator();
-                        egui::Grid::new("mouse").min_row_height(0.0).spacing([16.0, 5.0]).show(ui, |ui| {
-                            for (what, how) in MOUSE_HELP {
-                                ui.colored_label(t.accent, *how);
-                                ui.label(*what);
-                                ui.end_row();
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    main(ui, "Close").then_some(Outcome::Close)
+                Dialog::Shortcuts { choosing, note } => {
+                    self.shortcut_window(ui, choosing, note).then_some(Outcome::Close)
+                }
+                Dialog::Search { text, at } => {
+                    self.command_search(ui, text, at).map(|c| c.map_or(Outcome::Close, Outcome::Act))
+                }
+                Dialog::Outline(outline) => {
+                    ui.set_min_width(330.0);
+                    outline.show(ui, self, t);
+                    choice(ui, "Add outline", true, t)
+                        .map(|yes| if yes { Outcome::Run(outline.command()) } else { Outcome::Close })
                 }
             }
         });
@@ -224,6 +220,7 @@ impl App {
             Some(Outcome::Proceed(next)) => self.proceed(next),
             Some(Outcome::Export(export)) => self.choose_export_file(export),
             Some(Outcome::Run(command)) => self.edit(command),
+            Some(Outcome::Act(action)) => self.act(action),
             Some(Outcome::Replace) => {
                 if let Dialog::Replace(replace) = dialog {
                     self.replace_color(&replace);

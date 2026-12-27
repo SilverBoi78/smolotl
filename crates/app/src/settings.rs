@@ -1,3 +1,4 @@
+use crate::actions::Changes;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -20,13 +21,15 @@ pub struct Preferences {
     pub dark: bool,
     pub grid: bool,
     pub onion: bool,
+    /// Changed shortcuts.
+    pub keys: Changes,
     /// Newest first.
     pub recent: Vec<PathBuf>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Preferences { dark: true, grid: false, onion: true, recent: vec![] }
+        Preferences { dark: true, grid: false, onion: true, keys: Changes::new(), recent: vec![] }
     }
 }
 

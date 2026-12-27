@@ -4,7 +4,6 @@ use crate::actions::Action;
 use crate::app::App;
 use crate::dialogs::Dialog;
 use crate::icons::Icon;
-use crate::panels::tip;
 use eframe::egui::{
     self, Align, Align2, Color32, DragValue, FontId, Key, Layout, Pos2, Rect, Sense, Slider, Stroke, StrokeKind,
     TextEdit, TextureHandle, Ui, Vec2, pos2, vec2,
@@ -32,7 +31,7 @@ impl App {
     pub fn timeline(&mut self, ui: &mut Ui) {
         if self.editor.doc().frames.len() == 1 {
             ui.horizontal(|ui| {
-                if ui.button("Animate").on_hover_text(tip("Add a second frame", Action::AddFrame)).clicked() {
+                if ui.button("Animate").on_hover_text(self.tip("Add a second frame", Action::AddFrame)).clicked() {
                     self.act(Action::AddFrame);
                 }
                 ui.colored_label(self.theme().dim, "Add a frame to start an animation");
@@ -51,7 +50,8 @@ impl App {
                 self.act(Action::Play);
             }
             let mut onion = self.prefs.onion;
-            let hint = tip("Shows the frames before (red) and after (blue) through the current layer", Action::Onion);
+            let hint =
+                self.tip("Shows the frames before (red) and after (blue) through the current layer", Action::Onion);
             if ui.checkbox(&mut onion, "Onion skin").on_hover_text(hint).changed() {
                 self.act(Action::Onion);
             }
@@ -88,7 +88,7 @@ impl App {
         }
     }
 
-    fn new_tag(&self) -> Dialog {
+    pub fn new_tag(&self) -> Dialog {
         let (at, last) = (self.editor.frame_index() + 1, self.editor.doc().frames.len());
         Dialog::Tag { index: None, name: String::new(), from: at, to: last, direction: Direction::Forward }
     }
@@ -217,7 +217,7 @@ impl App {
         ui.painter().rect_filled(plus, 0.0, if r.hovered() { t.hover } else { t.panel });
         ui.painter().rect_stroke(plus, 0.0, Stroke::new(2.0, t.line), StrokeKind::Outside);
         ui.painter().text(plus.center(), Align2::CENTER_CENTER, "+", FontId::proportional(22.0), t.text);
-        if r.on_hover_text(tip("Add a copy of the current frame", Action::AddFrame)).clicked() {
+        if r.on_hover_text(self.tip("Add a copy of the current frame", Action::AddFrame)).clicked() {
             self.act(Action::AddFrame);
         }
         if let Some(c) = command {

@@ -2,15 +2,19 @@ use crate::adjust::{Scope, clean_palette};
 use crate::animation::Tag;
 use crate::color::{Color, ColorMode, DEFAULT_PALETTE, MAX_PALETTE, Pixel};
 use crate::composite::flatten_pixel;
-use crate::document::{Document, Frame, FrameId, Layer, LayerId};
+use crate::document::{Document, Frame, FrameId, Layer, LayerId, MAX_SIZE};
+use crate::floating::Floating;
 use crate::geometry::{Point, Rect, pt};
-use crate::image::Image;
+use crate::paint::{self, Density};
 use crate::raster;
+use crate::selection::Selection;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAX_UNDO: usize = 1000;
 pub const MAX_BRUSH: u32 = 64;
+/// Longest side of a brush made from artwork.
+pub const MAX_STAMP: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -35,17 +39,89 @@ pub enum ShapeKind {
     Ellipse,
 }
 
+/// What the pencil does to the pixels it touches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paint {
+    Solid,
+    /// Paints only some pixels, in a regular pattern.
+    Dither,
+    /// Moves each pixel one step lighter or darker within the palette.
+    Shade,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillStyle {
+    Solid,
+    Dither,
+    /// From the colour to `Settings::second`, along the dragged line.
+    Gradient,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectKind {
+    Rectangle,
+    /// A freely drawn line.
+    Lasso,
+    /// All pixels like the one clicked.
+    SameColor,
+}
+
+/// What a new selection does with the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combine {
+    Replace,
+    Add,
+    Subtract,
+}
+
+/// What is held down along with the main button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Continues from the last stroke, keeps shapes regular, adds to a selection.
+    pub shift: bool,
+    /// Takes away from a selection.
+    pub ctrl: bool,
+    /// The right button instead of the left: erases, or shades the other way.
+    pub right: bool,
+}
+
+impl From<bool> for Held {
+    fn from(shift: bool) -> Self {
+        Held { shift, ..Held::default() }
+    }
+}
+
 /// How the tools behave. Not part of the document, so not undone.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub color: Color,
     pub size: u32,
     pub brush: BrushShape,
+    /// Artwork used as a brush, in place of `size` and `brush`.
+    pub stamp: Option<Arc<Clip>>,
+    /// Paint the shape of `stamp` in the current colour.
+    pub stamp_tinted: bool,
+    /// Leave room between stamps, so they do not smear.
+    pub stamp_apart: bool,
+    pub paint: Paint,
+    pub density: Density,
+    /// Shade towards light rather than dark.
+    pub lighten: bool,
+    /// Repeat everything drawn on the other half of the canvas.
+    pub mirror_x: bool,
+    pub mirror_y: bool,
+    pub fill: FillStyle,
+    /// End of a gradient. May be clear.
+    pub second: Color,
+    /// Gradients use in-between colours instead of a dither pattern.
+    pub smooth: bool,
+    pub select: SelectKind,
+    pub combine: Combine,
     /// Drop the extra corner pixels of freehand lines one pixel wide.
     pub pixel_perfect: bool,
     pub shape: ShapeKind,
     pub shape_filled: bool,
-    /// Fill only the connected area, rather than that colour everywhere.
+    /// Fill or select only the connected area, rather than that colour everywhere.
     pub fill_connected: bool,
     /// Drawing past an edge continues at the opposite one, for repeating art.
     pub wrap: bool,
@@ -66,6 +142,7 @@ pub enum Command {
     Redo,
     SelectAll,
     Deselect,
+    InvertSelection,
     /// Clears the selected pixels, or the whole layer without a selection.
     Delete,
     Nudge(i32, i32),
@@ -75,6 +152,15 @@ pub enum Command {
     AddColor(Color),
     RemoveColor(usize),
     SetPalette(Vec<Color>),
+    /// Draws a line around what the current layer shows, or along its inner
+    /// edge. Only within the selection, if there is one.
+    Outline {
+        color: Color,
+        inside: bool,
+        corners: bool,
+        /// In all frames of the layer.
+        everywhere: bool,
+    },
     /// Swaps one exact colour for another in the artwork, and in the palette
     /// too if `palette` is set. A clear `to` erases.
     ReplaceColor {
@@ -137,23 +223,14 @@ pub enum Transform {
     Rotate,
 }
 
-/// Selected pixels lifted off the layer, so they can be moved again and again
-/// without eating what is under them.
-#[derive(Debug)]
-struct Floating {
-    base: Document,
-    width: i32,
-    pixels: Vec<Pixel>,
-}
-
 /// What undo restores.
 #[derive(Clone)]
 struct State {
     doc: Document,
     /// Names this version of the artwork, for "has it been saved?".
     revision: u64,
-    selection: Option<Rect>,
-    floating: Option<Arc<Floating>>,
+    selection: Option<Selection>,
+    floating: Option<Floating>,
 }
 
 /// Layer and frame being edited.
@@ -171,19 +248,36 @@ struct Step {
 enum Gesture {
     Freehand(Freehand),
     Shape { start: Point },
-    NewSelection { start: Point, moved: bool },
-    Move { start: Point, from: Rect },
+    Gradient { start: Point, area: Selection },
+    NewSelection { start: Point, moved: bool, old: Option<Selection>, combine: Combine },
+    Lasso { path: Vec<Point>, old: Option<Selection>, combine: Combine },
+    Move { start: Point, moved: bool, floating: Floating },
+    Transform,
     Pick,
 }
 
 struct Freehand {
-    pixel: Pixel,
-    brush: Vec<Point>,
+    /// Pixels to set, relative to the pointer.
+    brush: Vec<(Point, Pixel)>,
+    ink: Ink,
     last: Point,
+    /// Where the brush last touched, and how far it must go to touch again.
+    touched: Point,
+    apart: Option<(i32, i32)>,
     /// Set when drawing pixel-perfect lines: the last two pixels kept.
     trail: Option<(Option<Point>, Point)>,
     /// How often each pixel was drawn, to know when it is safe to take it back.
     drawn: HashMap<Point, u32>,
+}
+
+enum Ink {
+    Solid,
+    Dither(Density),
+    /// Shades found so far.
+    Shade {
+        lighter: bool,
+        known: HashMap<Pixel, Pixel>,
+    },
 }
 
 pub struct Editor {
@@ -214,6 +308,19 @@ impl Editor {
                 shape: ShapeKind::Rectangle,
                 shape_filled: false,
                 fill_connected: true,
+                stamp: None,
+                stamp_tinted: false,
+                stamp_apart: true,
+                paint: Paint::Solid,
+                density: Density::Half,
+                lighten: false,
+                mirror_x: false,
+                mirror_y: false,
+                fill: FillStyle::Solid,
+                second: doc.palette.get(1).copied().unwrap_or(Color::CLEAR),
+                smooth: false,
+                select: SelectKind::Rectangle,
+                combine: Combine::Replace,
                 wrap: false,
             },
             layer: doc.layers[0].id,
@@ -274,8 +381,21 @@ impl Editor {
         }
     }
 
+    /// The smallest rectangle around the selection.
     pub fn selection(&self) -> Option<Rect> {
-        self.state.selection
+        self.state.selection.as_ref().map(|s| s.bounds())
+    }
+
+    pub fn selected(&self) -> Option<&Selection> {
+        self.state.selection.as_ref()
+    }
+
+    /// The line of a lasso being drawn.
+    pub fn lasso_path(&self) -> Option<&[Point]> {
+        match &self.gesture {
+            Some((Gesture::Lasso { path, .. }, _)) => Some(path),
+            _ => None,
+        }
     }
 
     /// Changes whenever the artwork does, and returns to its old value on undo.
@@ -297,48 +417,65 @@ impl Editor {
 
     // ---- pointer gestures ----
 
-    /// `constrain` (Shift) draws a line from the last stroke, or keeps shapes regular.
-    pub fn press(&mut self, tool: Tool, at: Point, constrain: bool) {
+    pub fn press(&mut self, tool: Tool, at: Point, held: impl Into<Held>) {
         self.release();
         self.live = false;
+        let held = held.into();
         let origin = self.state.clone();
         let gesture = match tool {
             Tool::Pencil | Tool::Eraser => {
                 self.drop_floating();
-                let s = &self.settings;
-                let fine = s.size == 1 && s.pixel_perfect;
-                let pixel = if tool == Tool::Eraser { Pixel::CLEAR } else { self.encode(s.color) };
-                let from = self.last_point.filter(|_| constrain).unwrap_or(at);
-                let mut stroke = Freehand {
-                    pixel,
-                    brush: raster::brush(s.size, s.brush),
-                    last: from,
-                    trail: None,
-                    drawn: HashMap::new(),
-                };
-                self.stamp(&mut stroke, from);
-                stroke.trail = fine.then_some((None, from));
+                let mut stroke = self.new_stroke(tool, at, held);
+                let from = self.last_point.filter(|_| held.shift).unwrap_or(at);
+                (stroke.last, stroke.touched) = (from, from);
+                self.stamp(&mut stroke, from, &origin);
+                stroke.trail = stroke.trail.map(|_| (None, from));
                 self.stroke_to(&mut stroke, at, &origin);
                 Gesture::Freehand(stroke)
             }
             Tool::Fill => {
                 self.drop_floating();
-                self.fill(at);
-                return self.commit(origin, (self.layer, self.frame));
+                if self.settings.fill != FillStyle::Gradient {
+                    self.fill(at);
+                    return self.commit(origin, (self.layer, self.frame));
+                }
+                let Some(area) = self.fill_area(&[at]) else { return self.commit(origin, (self.layer, self.frame)) };
+                self.draw_gradient(at, at, &area, &origin);
+                Gesture::Gradient { start: at, area }
             }
             Tool::Shape => {
                 self.drop_floating();
                 self.draw_shape(at, at, &origin);
                 Gesture::Shape { start: at }
             }
-            Tool::Select => match self.state.selection {
-                Some(from) if from.contains(at) => Gesture::Move { start: at, from },
-                _ => {
-                    self.state.selection = None;
+            Tool::Select => {
+                let combine = match held {
+                    Held { ctrl: true, .. } => Combine::Subtract,
+                    Held { shift: true, .. } => Combine::Add,
+                    _ => self.settings.combine,
+                };
+                if combine == Combine::Replace && self.state.selection.as_ref().is_some_and(|s| s.contains(at)) {
+                    Gesture::Move { start: at, moved: false, floating: self.lift() }
+                } else {
                     self.drop_floating();
-                    Gesture::NewSelection { start: at, moved: false }
+                    let old = self.state.selection.take().filter(|_| combine != Combine::Replace);
+                    match self.settings.select {
+                        SelectKind::Rectangle => {
+                            self.state.selection = old.clone();
+                            Gesture::NewSelection { start: at, moved: false, old, combine }
+                        }
+                        SelectKind::Lasso => {
+                            self.state.selection = old.clone();
+                            Gesture::Lasso { path: vec![at], old, combine }
+                        }
+                        SelectKind::SameColor => {
+                            let new = self.same_color(at);
+                            self.state.selection = joined(old, new, combine);
+                            return self.commit(origin, (self.layer, self.frame));
+                        }
+                    }
                 }
-            },
+            }
             Tool::Picker => {
                 self.pick(at);
                 Gesture::Pick
@@ -355,12 +492,25 @@ impl Editor {
                 let end = if constrain { self.regular(*start, at) } else { at };
                 self.draw_shape(*start, end, &origin);
             }
-            Gesture::NewSelection { start, moved } => {
+            Gesture::Gradient { start, area } => self.draw_gradient(*start, at, area, &origin),
+            Gesture::NewSelection { start, moved, old, combine } => {
                 *moved |= at != *start;
-                let canvas = self.state.doc.bounds();
-                self.state.selection = moved.then(|| Rect::spanning(*start, at)).and_then(|r| r.intersect(canvas));
+                let new = moved.then(|| Rect::spanning(*start, at)).and_then(|r| r.intersect(self.state.doc.bounds()));
+                self.state.selection = joined(old.clone(), new.map(Selection::from), *combine);
             }
-            Gesture::Move { start, from } => self.move_selection(from.moved(at.x - start.x, at.y - start.y)),
+            Gesture::Lasso { path, .. } => {
+                if path.last() != Some(&at) {
+                    path.push(at);
+                }
+            }
+            Gesture::Move { start, moved, floating } => {
+                *moved |= at != *start;
+                if *moved {
+                    let frame = floating.frame.moved(at.x - start.x, at.y - start.y);
+                    self.place(floating.placed(frame, floating.angle));
+                }
+            }
+            Gesture::Transform => {}
             Gesture::Pick => self.pick(at),
         }
         self.gesture = Some((gesture, origin));
@@ -368,10 +518,65 @@ impl Editor {
 
     pub fn release(&mut self) {
         let Some((gesture, origin)) = self.gesture.take() else { return };
-        if let Gesture::Freehand(stroke) = gesture {
-            self.last_point = Some(stroke.last);
+        match gesture {
+            Gesture::Freehand(stroke) => self.last_point = Some(stroke.last),
+            Gesture::Lasso { path, old, combine } => {
+                let new = Selection::lasso(&path, self.state.doc.bounds()).filter(|_| path.len() > 1);
+                self.state.selection = joined(old, new, combine);
+            }
+            // A click inside a selection by colour asks for another colour.
+            Gesture::Move { start, moved: false, .. } if self.settings.select == SelectKind::SameColor => {
+                self.drop_floating();
+                self.state.selection = self.same_color(start);
+            }
+            _ => {}
         }
         self.commit(origin, (self.layer, self.frame));
+    }
+
+    /// Starts stretching or turning the selection. `set_transform` follows,
+    /// then `release`. Returns where it is now, and its angle in radians.
+    pub fn begin_transform(&mut self, turning: bool) -> Option<(Rect, f32)> {
+        self.release();
+        self.live = false;
+        self.state.selection.as_ref()?;
+        let origin = self.state.clone();
+        let mut floating = self.lift();
+        // Stretching something that was turned would slant it.
+        if !turning && floating.angle != 0.0 {
+            floating = floating.baked();
+        }
+        let start = (floating.frame, floating.angle);
+        self.state.floating = Some(floating);
+        self.gesture = Some((Gesture::Transform, origin));
+        Some(start)
+    }
+
+    /// `frame` is where the selection would be without the turn, which is
+    /// about the middle.
+    pub fn set_transform(&mut self, frame: Rect, angle: f32) {
+        let size = 1..=MAX_SIZE as i32;
+        if let (Some((Gesture::Transform, _)), Some(f)) = (&self.gesture, &self.state.floating)
+            && size.contains(&frame.w)
+            && size.contains(&frame.h)
+        {
+            let full_turn = std::f32::consts::TAU;
+            self.place(f.placed(frame, angle.rem_euclid(full_turn)));
+        }
+    }
+
+    /// Makes the selected pixels the brush. False if nothing is drawn there,
+    /// or it is too large.
+    pub fn take_brush(&mut self) -> bool {
+        if self.state.selection.is_none() {
+            return false;
+        }
+        let clip = self.copy();
+        let fits = clip.width.max(clip.height) <= MAX_STAMP && clip.colors.iter().any(|c| c.a != 0);
+        if fits {
+            self.settings.stamp = Some(Arc::new(clip));
+        }
+        fits
     }
 
     /// Abandons the gesture in progress.
@@ -409,15 +614,25 @@ impl Editor {
             Command::Redo => return self.step_history(false),
             Command::SelectAll => {
                 self.drop_floating();
-                self.state.selection = Some(self.state.doc.bounds());
+                self.state.selection = Some(self.state.doc.bounds().into());
             }
             Command::Deselect => {
                 self.drop_floating();
                 self.state.selection = None;
             }
+            Command::InvertSelection => {
+                self.drop_floating();
+                let old = self.state.selection.take();
+                let canvas = self.state.doc.bounds();
+                self.state.selection = Selection::from_fn(canvas, |p| !old.as_ref().is_some_and(|s| s.contains(p)));
+            }
+            Command::Outline { color, inside, corners, everywhere } => {
+                self.drop_floating();
+                self.outline(color, inside, corners, everywhere);
+            }
             Command::Delete => match self.state.floating.take() {
                 Some(f) => {
-                    self.state.doc = f.base.clone();
+                    self.state.doc = (*f.base).clone();
                     self.state.selection = None;
                 }
                 None => {
@@ -427,8 +642,9 @@ impl Editor {
                 }
             },
             Command::Nudge(dx, dy) => {
-                if let Some(r) = self.state.selection {
-                    self.move_selection(r.moved(dx, dy));
+                if self.state.selection.is_some() {
+                    let floating = self.lift();
+                    self.place(floating.placed(floating.frame.moved(dx, dy), floating.angle));
                 }
             }
             Command::Paste(clip) => self.paste(&clip),
@@ -464,7 +680,7 @@ impl Editor {
             Command::Crop | Command::Trim => {
                 self.drop_floating();
                 let trim = matches!(command, Command::Trim);
-                let area = if trim { self.state.doc.drawn_area() } else { self.state.selection };
+                let area = if trim { self.state.doc.drawn_area() } else { self.selection() };
                 if let Some(r) = area {
                     self.state.doc.resize_canvas(r.w as usize, r.h as usize, -r.x, -r.y);
                     self.after_resize(&origin);
@@ -599,10 +815,12 @@ impl Editor {
         let decode = |p: Pixel| p.decode(doc.mode, &doc.palette);
         let area = self.selected_area();
         let colors = match &self.state.floating {
-            Some(f) => f.pixels.iter().map(|&p| decode(p)).collect(),
+            Some(f) => f.shown.pixels.iter().map(|&p| decode(p)).collect(),
             None => {
                 let image = doc.image(self.layer, self.frame);
-                area.points().map(|p| image.map_or(Color::CLEAR, |i| decode(i.get(p)))).collect()
+                let chosen = |p: &Point| self.state.selection.as_ref().is_none_or(|s| s.contains(*p));
+                let decode = |p: Point| image.map_or(Color::CLEAR, |i| decode(i.get(p)));
+                area.points().map(|p| if chosen(&p) { decode(p) } else { Color::CLEAR }).collect()
             }
         };
         Clip { width: area.w as usize, height: area.h as usize, colors }
@@ -647,41 +865,126 @@ impl Editor {
         if self.settings.wrap { pt(p.x.rem_euclid(doc.width as i32), p.y.rem_euclid(doc.height as i32)) } else { p }
     }
 
+    /// The point and its mirror images, as far as mirroring is on.
+    fn mirrored(&self, p: Point) -> impl Iterator<Item = Point> + use<> {
+        let (doc, s) = (&self.state.doc, &self.settings);
+        let (x, y) = (doc.width as i32 - 1 - p.x, doc.height as i32 - 1 - p.y);
+        let all = [
+            Some(p),
+            s.mirror_x.then_some(pt(x, p.y)),
+            s.mirror_y.then_some(pt(p.x, y)),
+            (s.mirror_x && s.mirror_y).then_some(pt(x, y)),
+        ];
+        all.into_iter().flatten()
+    }
+
     /// Changes one pixel of the current layer, if the selection allows it.
     fn plot(&mut self, p: Point, value: Pixel) {
         let p = self.wrapped(p);
         let doc = &self.state.doc;
         // Clearing an empty cel must not create an image, or it would count as a change.
         let pointless = value == Pixel::CLEAR && doc.image(self.layer, self.frame).is_none();
-        if !pointless && doc.contains(p) && self.state.selection.is_none_or(|s| s.contains(p)) {
+        if !pointless && doc.contains(p) && self.state.selection.as_ref().is_none_or(|s| s.contains(p)) {
             self.state.doc.image_mut(self.layer, self.frame).set(p, value);
         }
     }
 
-    fn stamp(&mut self, stroke: &mut Freehand, at: Point) {
+    fn plot_mirrored(&mut self, p: Point, value: Pixel) {
+        self.mirrored(p).for_each(|p| self.plot(p, value));
+    }
+
+    fn new_stroke(&self, tool: Tool, at: Point, held: Held) -> Freehand {
+        let s = &self.settings;
+        let shading = tool == Tool::Pencil && s.paint == Paint::Shade;
+        let erasing = tool == Tool::Eraser || (held.right && !shading);
+        let ink = match s.paint {
+            _ if erasing => Ink::Solid,
+            Paint::Solid => Ink::Solid,
+            Paint::Dither => Ink::Dither(s.density),
+            Paint::Shade => Ink::Shade { lighter: s.lighten != held.right, known: HashMap::new() },
+        };
+        let own = self.encode(s.color);
+        let pixel = |c: Color| {
+            if erasing {
+                Pixel::CLEAR
+            } else if s.stamp_tinted {
+                own
+            } else {
+                self.encode(c)
+            }
+        };
+        let mut apart = None;
+        let brush = match &s.stamp {
+            Some(clip) => {
+                let (w, h) = (clip.width as i32, clip.height as i32);
+                apart = (s.stamp_apart && !erasing && !shading).then_some((w, h));
+                let area = Rect::new(-((w - 1) / 2), -((h - 1) / 2), w, h);
+                area.points().zip(&clip.colors).filter(|(_, c)| c.a != 0).map(|(p, &c)| (p, pixel(c))).collect()
+            }
+            None => {
+                let value = if erasing { Pixel::CLEAR } else { own };
+                raster::brush(s.size, s.brush).into_iter().map(|p| (p, value)).collect()
+            }
+        };
+        let fine = s.stamp.is_none() && s.size == 1 && s.pixel_perfect;
+        Freehand { brush, ink, last: at, touched: at, apart, trail: fine.then_some((None, at)), drawn: HashMap::new() }
+    }
+
+    fn stamp(&mut self, stroke: &mut Freehand, at: Point, origin: &State) {
         for i in 0..stroke.brush.len() {
-            let p = pt(at.x + stroke.brush[i].x, at.y + stroke.brush[i].y);
-            self.plot(p, stroke.pixel);
+            let (offset, value) = stroke.brush[i];
+            for p in self.mirrored(pt(at.x + offset.x, at.y + offset.y)) {
+                let p = self.wrapped(p);
+                let value = match &mut stroke.ink {
+                    Ink::Solid => value,
+                    Ink::Dither(density) if density.paints(p) => value,
+                    Ink::Dither(_) => continue,
+                    Ink::Shade { lighter, known } => {
+                        // From the picture before the stroke, so crossing a place twice counts once.
+                        let doc = &origin.doc;
+                        let old = doc.image(self.layer, self.frame).map_or(Pixel::CLEAR, |i| i.get(p));
+                        if old == Pixel::CLEAR {
+                            continue;
+                        }
+                        *known.entry(old).or_insert_with(|| {
+                            let color = old.decode(doc.mode, &doc.palette);
+                            let new = paint::shade(color, &doc.palette, *lighter);
+                            new.map_or(old, |c| Pixel::encode(c, doc.mode, &doc.palette))
+                        })
+                    }
+                };
+                self.plot(p, value);
+            }
         }
-        if stroke.brush.len() == 1 {
-            *stroke.drawn.entry(self.wrapped(at)).or_default() += 1;
+        if stroke.trail.is_some() {
+            for p in self.mirrored(at) {
+                *stroke.drawn.entry(self.wrapped(p)).or_default() += 1;
+            }
         }
     }
 
     fn stroke_to(&mut self, stroke: &mut Freehand, to: Point, origin: &State) {
         for p in raster::line(stroke.last, to).into_iter().skip(1) {
-            self.stamp(stroke, p);
+            if let Some((w, h)) = stroke.apart {
+                if (p.x - stroke.touched.x).abs() < w && (p.y - stroke.touched.y).abs() < h {
+                    continue;
+                }
+                stroke.touched = p;
+            }
+            self.stamp(stroke, p, origin);
             let Some((before, middle)) = stroke.trail else { continue };
             let corner = before.is_some_and(|b| {
                 (b.x == middle.x || b.y == middle.y) && (p.x == middle.x || p.y == middle.y) && b.x != p.x && b.y != p.y
             });
             if corner {
-                let middle = self.wrapped(middle);
-                let count = stroke.drawn.entry(middle).or_default();
-                *count -= 1;
-                if *count == 0 {
-                    let old = origin.doc.image(self.layer, self.frame).map_or(Pixel::CLEAR, |i| i.get(middle));
-                    self.plot(middle, old);
+                for middle in self.mirrored(middle) {
+                    let middle = self.wrapped(middle);
+                    let count = stroke.drawn.entry(middle).or_default();
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        let old = origin.doc.image(self.layer, self.frame).map_or(Pixel::CLEAR, |i| i.get(middle));
+                        self.plot(middle, old);
+                    }
                 }
                 stroke.trail = Some((before, p));
             } else {
@@ -703,13 +1006,13 @@ impl Editor {
         };
         if self.settings.shape_filled && self.settings.shape != ShapeKind::Line {
             for p in raster::fill_outline(&outline) {
-                self.plot(p, pixel);
+                self.plot_mirrored(p, pixel);
             }
         } else {
             let brush = raster::brush(self.settings.size, self.settings.brush);
             for p in outline {
                 for o in &brush {
-                    self.plot(pt(p.x + o.x, p.y + o.y), pixel);
+                    self.plot_mirrored(pt(p.x + o.x, p.y + o.y), pixel);
                 }
             }
         }
@@ -731,59 +1034,82 @@ impl Editor {
         pt(from.x + long * sign(dx), from.y + long * sign(dy))
     }
 
+    /// What a fill at any of these points covers.
+    fn fill_area(&self, starts: &[Point]) -> Option<Selection> {
+        let doc = &self.state.doc;
+        let canvas = doc.bounds();
+        let allowed = |p: Point| self.state.selection.as_ref().is_none_or(|s| s.contains(p));
+        let image = doc.image(self.layer, self.frame).map(|i| &**i);
+        let mut found: Vec<Vec<bool>> = vec![];
+        for start in starts {
+            let start = self.wrapped(*start);
+            let index = (start.y * canvas.w + start.x) as usize;
+            if canvas.contains(start) && allowed(start) && !found.iter().any(|f| f[index]) {
+                let (connected, wrap) = (self.settings.fill_connected, self.settings.wrap);
+                found.push(paint::same_value(image, canvas, allowed, start, connected, wrap));
+            }
+        }
+        Selection::from_fn(canvas, |p| found.iter().any(|f| f[(p.y * canvas.w + p.x) as usize]))
+    }
+
     fn fill(&mut self, at: Point) {
-        let at = self.wrapped(at);
-        let wrap = self.settings.wrap;
-        let canvas = self.state.doc.bounds();
-        let area = self.canvas_selection();
-        if !area.is_some_and(|a| a.contains(at)) {
-            return;
-        }
-        let area = area.unwrap();
+        let starts: Vec<Point> = self.mirrored(at).collect();
+        let Some(area) = self.fill_area(&starts) else { return };
         let new = self.encode(self.settings.color);
-        let connected = self.settings.fill_connected;
-        let image: &mut Image = self.state.doc.image_mut(self.layer, self.frame);
-        let old = image.get(at);
-        if old == new {
-            return;
+        let dither = (self.settings.fill == FillStyle::Dither).then_some(self.settings.density);
+        let image = self.state.doc.image_mut(self.layer, self.frame);
+        area.points().filter(|&p| dither.is_none_or(|d| d.paints(p))).for_each(|p| image.set(p, new));
+    }
+
+    fn draw_gradient(&mut self, start: Point, end: Point, area: &Selection, origin: &State) {
+        self.state.doc = origin.doc.clone();
+        let doc = &mut self.state.doc;
+        let (mode, palette) = (doc.mode, doc.palette.clone());
+        let colors = [self.settings.color, self.settings.second];
+        let image = doc.image_mut(self.layer, self.frame);
+        for p in area.points() {
+            if let Some(c) = paint::gradient(p, start, end, colors, self.settings.smooth) {
+                image.set(p, Pixel::encode(c, mode, &palette));
+            }
         }
-        if !connected {
-            for p in area.points().filter(|&p| image.get(p) == old).collect::<Vec<_>>() {
-                image.set(p, new);
-            }
-            return;
+    }
+
+    fn same_color(&self, at: Point) -> Option<Selection> {
+        let doc = &self.state.doc;
+        let at = self.wrapped(at);
+        if !doc.contains(at) {
+            return None;
         }
-        let mut todo = vec![at];
-        while let Some(p) = todo.pop() {
-            if image.get(p) != old {
-                continue;
-            }
-            // Fill this row both ways, noting where rows above and below continue.
-            let open = |image: &Image, p: Point| area.contains(p) && image.get(p) == old;
-            let mut x = p.x;
-            while open(image, pt(x - 1, p.y)) {
-                x -= 1;
-            }
-            let (mut above, mut below) = (false, false);
-            while open(image, pt(x, p.y)) {
-                image.set(pt(x, p.y), new);
-                for (y, was) in [(p.y - 1, &mut above), (p.y + 1, &mut below)] {
-                    let is = open(image, pt(x, y));
-                    if is && !*was {
-                        todo.push(pt(x, y));
-                    }
-                    *was = is;
+        let image = doc.image(self.layer, self.frame).map(|i| &**i);
+        let found = paint::same_value(image, doc.bounds(), |_| true, at, self.settings.fill_connected, false);
+        Selection::from_fn(doc.bounds(), |p| found[(p.y * doc.width as i32 + p.x) as usize])
+    }
+
+    fn outline(&mut self, color: Color, inside: bool, corners: bool, everywhere: bool) {
+        let pixel = self.encode(color);
+        let doc = &mut self.state.doc;
+        let near: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|y| (-1..=1).map(move |x| (x, y)))
+            .filter(|&(x, y)| (x, y) != (0, 0) && (corners || x == 0 || y == 0))
+            .collect();
+        // Frames that share a drawing get one outline, not several.
+        let cels = doc.cels.iter().filter(|((l, f), _)| *l == self.layer && (everywhere || *f == self.frame));
+        let images: std::collections::BTreeSet<_> = cels.map(|(_, &id)| id).collect();
+        for id in images {
+            let image = doc.images.get_mut(&id).expect("cels name existing images");
+            let mut line = vec![];
+            image.for_each_drawn(|p, _| {
+                let around = near.iter().map(|(x, y)| pt(p.x + x, p.y + y)).filter(|&n| image.get(n) == Pixel::CLEAR);
+                if !inside {
+                    line.extend(around);
+                } else if around.count() > 0 {
+                    line.push(p);
                 }
-                if wrap {
-                    let across = [
-                        (x == 0, pt(canvas.w - 1, p.y)),
-                        (x == canvas.w - 1, pt(0, p.y)),
-                        (p.y == 0, pt(x, canvas.h - 1)),
-                        (p.y == canvas.h - 1, pt(x, 0)),
-                    ];
-                    todo.extend(across.into_iter().filter(|a| a.0 && area.contains(a.1)).map(|a| a.1));
-                }
-                x += 1;
+            });
+            line.retain(|&p| self.state.selection.as_ref().is_none_or(|s| s.contains(p)));
+            if !line.is_empty() {
+                let image = Arc::make_mut(image);
+                line.into_iter().for_each(|p| image.set(p, pixel));
             }
         }
     }
@@ -797,9 +1123,9 @@ impl Editor {
 
     // ---- selection ----
 
-    /// The selection, or the whole canvas without one.
+    /// The box around the selection, or the whole canvas without one.
     fn selected_area(&self) -> Rect {
-        self.state.selection.unwrap_or(self.state.doc.bounds())
+        self.selection().unwrap_or(self.state.doc.bounds())
     }
 
     /// The part of the selection that is on the canvas.
@@ -810,48 +1136,47 @@ impl Editor {
     /// Leaves moved pixels where they are.
     fn drop_floating(&mut self) {
         if self.state.floating.take().is_some() {
-            self.state.selection = self.state.selection.and(self.canvas_selection());
+            let canvas = self.state.doc.bounds();
+            self.state.selection = self.state.selection.take().and_then(|s| s.clipped(canvas));
         }
-    }
-
-    fn move_selection(&mut self, to: Rect) {
-        let floating = self.lift();
-        self.place(floating, to);
     }
 
     /// Takes the selected pixels off the layer, unless they already are.
-    fn lift(&self) -> Arc<Floating> {
+    fn lift(&self) -> Floating {
         if let Some(floating) = &self.state.floating {
             return floating.clone();
         }
-        let area = self.selected_area();
         let doc = &self.state.doc;
+        let area = self.state.selection.clone().unwrap_or(doc.bounds().into());
         let image = doc.image(self.layer, self.frame);
-        let pixels = area.points().map(|p| image.map_or(Pixel::CLEAR, |i| i.get(p))).collect();
+        let value = |p: Point| image.filter(|_| area.contains(p)).map_or(Pixel::CLEAR, |i| i.get(p));
+        let pixels = area.bounds().points().map(value).collect();
         let mut base = doc.clone();
         if image.is_some() {
             let under = base.image_mut(self.layer, self.frame);
             area.points().for_each(|p| under.set(p, Pixel::CLEAR));
         }
-        Arc::new(Floating { base, width: area.w, pixels })
+        Floating::new(Arc::new(base), area, pixels)
     }
 
     fn transform(&mut self, transform: Transform) {
         let whole_layer = self.state.selection.is_none();
-        let area = self.selected_area();
         let old = self.lift();
+        let shown = &old.shown;
+        let area = shown.area.bounds();
         let (w, h) = (area.w, area.h);
         let (new_w, new_h) = if transform == Transform::Rotate { (h, w) } else { (w, h) };
-        let source = |x: i32, y: i32| match transform {
-            Transform::FlipHorizontal => (w - 1 - x, y),
-            Transform::FlipVertical => (x, h - 1 - y),
-            Transform::Rotate => (y, h - 1 - x),
+        let source = |p: Point| {
+            let (x, y) = match transform {
+                Transform::FlipHorizontal => (w - 1 - p.x, p.y),
+                Transform::FlipVertical => (p.x, h - 1 - p.y),
+                Transform::Rotate => (p.y, h - 1 - p.x),
+            };
+            (y * w + x) as usize
         };
-        let pixels = Rect::new(0, 0, new_w, new_h).points().map(|p| {
-            let (x, y) = source(p.x, p.y);
-            old.pixels[(y * w + x) as usize]
-        });
-        let new = Floating { base: old.base.clone(), width: new_w, pixels: pixels.collect() };
+        let places = || Rect::new(0, 0, new_w, new_h).points().map(source);
+        let pixels = places().map(|i| shown.pixels[i]).collect();
+        let mask = shown.area.mask().map(|m| places().map(|i| m[i]).collect());
         // Turns about the middle. Rounding the same way for both shapes brings
         // four quarter turns back to where they started.
         let to = Rect::new(
@@ -860,22 +1185,21 @@ impl Editor {
             new_w,
             new_h,
         );
-        self.place(Arc::new(new), to);
+        self.place(Floating::new(old.base.clone(), Selection::new(to, mask), pixels));
         if whole_layer {
             (self.state.floating, self.state.selection) = (None, None);
         }
     }
 
-    fn place(&mut self, floating: Arc<Floating>, at: Rect) {
-        self.state.doc = floating.base.clone();
-        for (i, &p) in floating.pixels.iter().enumerate().filter(|(_, p)| **p != Pixel::CLEAR) {
-            let i = i as i32;
-            let to = pt(at.x + i % floating.width, at.y + i / floating.width);
+    fn place(&mut self, floating: Floating) {
+        self.state.doc = (*floating.base).clone();
+        let shown = &floating.shown;
+        for (to, &p) in shown.area.bounds().points().zip(&shown.pixels).filter(|(_, p)| **p != Pixel::CLEAR) {
             if self.state.doc.contains(to) {
                 self.state.doc.image_mut(self.layer, self.frame).set(to, p);
             }
         }
-        self.state.selection = Some(at);
+        self.state.selection = Some(shown.area.clone());
         self.state.floating = Some(floating);
     }
 
@@ -890,7 +1214,17 @@ impl Editor {
         // Big clips start at the corner, so nothing is cut off on both sides.
         let at = Rect::new(area.x + ((area.w - w) / 2).max(0), area.y + ((area.h - h) / 2).max(0), w, h);
         let pixels = clip.colors.iter().map(|&c| self.encode(c)).collect();
-        self.place(Arc::new(Floating { base: self.state.doc.clone(), width: w, pixels }), at);
+        self.place(Floating::new(Arc::new(self.state.doc.clone()), at.into(), pixels));
+    }
+}
+
+fn joined(old: Option<Selection>, new: Option<Selection>, combine: Combine) -> Option<Selection> {
+    match (combine, old, new) {
+        (Combine::Replace, _, new) => new,
+        (Combine::Add, Some(old), Some(new)) => old.combined(&new, true),
+        (Combine::Add, old, new) => old.or(new),
+        (Combine::Subtract, Some(old), Some(new)) => old.combined(&new, false),
+        (Combine::Subtract, old, _) => old,
     }
 }
 
@@ -1338,6 +1672,178 @@ mod tests {
     }
 
     #[test]
+    fn mirrored_strokes_stay_symmetric() {
+        let mut e = editor(6, 4);
+        e.settings.mirror_x = true;
+        // The corner pixel is taken back on both sides.
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (1, 0), (1, 1), (2, 1)]);
+        assert_eq!(show(&e), "R....R\n.RRRR.\n......\n......");
+        let mut e = editor(6, 4);
+        (e.settings.mirror_x, e.settings.mirror_y) = (true, true);
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (1, 0), (1, 1)]);
+        assert_eq!(show(&e), "R....R\n.R..R.\n.R..R.\nR....R");
+        stroke(&mut e, Tool::Eraser, &[(5, 3)]);
+        assert_eq!(show(&e), "......\n.R..R.\n.R..R.\n......");
+        e.settings.mirror_y = false;
+        e.settings.shape = ShapeKind::Line;
+        stroke(&mut e, Tool::Shape, &[(0, 0), (0, 1)]);
+        assert_eq!(show(&e), "R....R\nRR..RR\n.R..R.\n......");
+        // One click fills both sides.
+        let mut e = editor(5, 1);
+        stroke(&mut e, Tool::Pencil, &[(2, 0)]);
+        e.settings.mirror_x = true;
+        e.settings.color = BLUE;
+        stroke(&mut e, Tool::Fill, &[(0, 0)]);
+        assert_eq!(show(&e), "BBRBB");
+    }
+
+    #[test]
+    fn dither_strokes_fit_together() {
+        let mut e = editor(4, 4);
+        (e.settings.paint, e.settings.size, e.settings.brush) = (Paint::Dither, 4, BrushShape::Square);
+        stroke(&mut e, Tool::Pencil, &[(1, 1)]);
+        assert_eq!(show(&e), "R.R.\n.R.R\nR.R.\n.R.R");
+        stroke(&mut e, Tool::Pencil, &[(2, 1), (0, 3)]);
+        assert_eq!(show(&e), "R.R.\n.R.R\nR.R.\n.R.R");
+        e.run(Command::Delete);
+        (e.settings.fill, e.settings.density) = (FillStyle::Dither, Density::Light);
+        stroke(&mut e, Tool::Fill, &[(3, 3)]);
+        assert_eq!(show(&e), "R.R.\n....\nR.R.\n....");
+    }
+
+    #[test]
+    fn shading_moves_one_step_per_stroke() {
+        let hex = |t: &str| Color::from_hex(t).unwrap();
+        let mut e = editor(3, 1);
+        e.settings.color = hex("38b764");
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (1, 0)]);
+        (e.settings.paint, e.settings.lighten) = (Paint::Shade, true);
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (2, 0), (0, 0)]);
+        let color = |e: &Editor, x| flatten_pixel(e.doc(), e.frame(), pt(x, 0)).to_hex();
+        assert_eq!((color(&e, 0).as_str(), color(&e, 2).as_str()), ("#a7f070", "#00000000"));
+        e.press(Tool::Pencil, pt(0, 0), Held { right: true, ..Held::default() });
+        e.release();
+        assert_eq!((color(&e, 0).as_str(), color(&e, 1).as_str()), ("#38b764", "#a7f070"));
+    }
+
+    #[test]
+    fn artwork_becomes_a_brush() {
+        let mut e = editor(6, 2);
+        assert!(!e.take_brush(), "nothing drawn yet");
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        e.settings.color = BLUE;
+        stroke(&mut e, Tool::Pencil, &[(1, 1)]);
+        stroke(&mut e, Tool::Select, &[(0, 0), (1, 1)]);
+        assert!(e.take_brush());
+        e.run(Command::Deselect);
+        e.run(Command::Delete);
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (5, 0)]);
+        assert_eq!(show(&e), "R.R.R.\n.B.B.B");
+        e.settings.stamp_tinted = true;
+        stroke(&mut e, Tool::Pencil, &[(0, 0)]);
+        assert_eq!(show(&e), "B.R.R.\n.B.B.B");
+        stroke(&mut e, Tool::Eraser, &[(0, 0), (4, 0)]);
+        assert_eq!(show(&e), "......\n......");
+    }
+
+    #[test]
+    fn gradients_follow_the_dragged_line() {
+        let mut e = editor(8, 2);
+        (e.settings.fill, e.settings.second) = (FillStyle::Gradient, BLUE);
+        stroke(&mut e, Tool::Fill, &[(0, 0), (3, 1), (7, 0)]);
+        let picture = show(&e);
+        assert!(picture.starts_with('R') && picture.ends_with('B') && !picture.contains(['.', '?']), "{picture}");
+        assert_eq!(e.undo.len(), 1);
+        e.settings.smooth = true;
+        stroke(&mut e, Tool::Select, &[(0, 0), (3, 0)]);
+        e.settings.fill_connected = false;
+        stroke(&mut e, Tool::Fill, &[(0, 0), (3, 0)]);
+        assert!(show(&e).contains('?'), "in-between colours");
+    }
+
+    #[test]
+    fn selections_by_shape_and_colour() {
+        let mut e = editor(5, 4);
+        stroke(&mut e, Tool::Pencil, &[(0, 0), (1, 0)]);
+        stroke(&mut e, Tool::Pencil, &[(4, 0)]);
+        e.settings.select = SelectKind::SameColor;
+        stroke(&mut e, Tool::Select, &[(0, 0)]);
+        assert_eq!(e.selection(), Some(Rect::new(0, 0, 2, 1)));
+        e.press(Tool::Select, pt(4, 0), true);
+        e.release();
+        assert_eq!(e.selected().unwrap().points().count(), 3);
+        e.run(Command::InvertSelection);
+        assert_eq!(e.selected().unwrap().points().count(), 17);
+        e.settings.color = BLUE;
+        e.settings.fill_connected = false;
+        stroke(&mut e, Tool::Fill, &[(0, 3)]);
+        assert_eq!(show(&e), "RRBBR\nBBBBB\nBBBBB\nBBBBB");
+        // Clicking another colour inside the selection takes that one.
+        e.run(Command::SelectAll);
+        stroke(&mut e, Tool::Select, &[(0, 0)]);
+        assert_eq!(e.selected().unwrap().points().count(), 3);
+        // Moving takes only what is selected.
+        stroke(&mut e, Tool::Select, &[(0, 0), (0, 2)]);
+        assert_eq!(show(&e), "..BB.\nBBBBB\nRRBBR\nBBBBB");
+        assert_eq!(e.copy().colors.iter().filter(|c| c.a > 0).count(), 3);
+        e.run(Command::Deselect);
+        e.settings.select = SelectKind::Lasso;
+        stroke(&mut e, Tool::Select, &[(0, 1), (3, 1), (0, 3)]);
+        let n = e.selected().unwrap().points().count();
+        e.press(Tool::Select, pt(0, 1), Held { ctrl: true, ..Held::default() });
+        e.drag(pt(3, 1), false);
+        e.release();
+        assert_eq!(e.selected().unwrap().points().count(), n - 4);
+        stroke(&mut e, Tool::Select, &[(4, 3)]);
+        assert_eq!(e.selection(), None, "a click outside selects nothing");
+    }
+
+    #[test]
+    fn selections_stretch_and_turn_without_loss() {
+        let mut e = editor(8, 8);
+        stroke(&mut e, Tool::Pencil, &[(2, 2), (3, 2)]);
+        assert_eq!(e.begin_transform(false), None);
+        stroke(&mut e, Tool::Select, &[(2, 2), (3, 3)]);
+        let before = show(&e);
+        let steps = e.undo.len();
+        let (frame, _) = e.begin_transform(false).unwrap();
+        e.set_transform(Rect { w: 4, h: 4, ..frame }, 0.0);
+        e.set_transform(Rect { w: 0, h: 4, ..frame }, 0.0);
+        e.release();
+        assert_eq!(e.doc().used_colors().len(), 1);
+        assert_eq!(show(&e).matches('R').count(), 8);
+        let (big, _) = e.begin_transform(true).unwrap();
+        e.set_transform(big, std::f32::consts::PI);
+        e.release();
+        assert_eq!(show(&e).lines().nth(4), Some("..RRRR.."));
+        assert_eq!(e.undo.len(), steps + 2);
+        e.run(Command::Undo);
+        let (now, _) = e.begin_transform(false).unwrap();
+        assert_eq!(now, big);
+        e.set_transform(frame, 0.0);
+        e.release();
+        assert_eq!(show(&e), before);
+    }
+
+    #[test]
+    fn outlines_go_around_or_inside() {
+        let mut e = editor(5, 5);
+        e.settings.shape_filled = true;
+        stroke(&mut e, Tool::Shape, &[(1, 1), (3, 3)]);
+        let line = |inside, corners| Command::Outline { color: BLUE, inside, corners, everywhere: false };
+        e.run(line(false, false));
+        assert_eq!(show(&e), ".BBB.\nBRRRB\nBRRRB\nBRRRB\n.BBB.");
+        e.run(Command::Undo);
+        e.run(line(false, true));
+        assert_eq!(show(&e), "BBBBB\nBRRRB\nBRRRB\nBRRRB\nBBBBB");
+        e.run(Command::Undo);
+        e.run(Command::AddFrame { copy: true });
+        e.run(Command::Outline { color: BLUE, inside: true, corners: false, everywhere: true });
+        e.go_to_frame(e.doc().frames[0].id);
+        assert_eq!(show(&e), ".....\n.BBB.\n.BRB.\n.BBB.\n.....");
+    }
+
+    #[test]
     fn random_edits_undo_and_redo_exactly() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut rnd = move |n: i32| {
@@ -1358,7 +1864,20 @@ mod tests {
                 let mut at = || (rnd(90) - 10, rnd(86) - 10);
                 let points = [at(), at(), at()];
                 e.settings.wrap = rnd(3) == 0;
-                match rnd(36) {
+                e.settings.mirror_x = rnd(4) == 0;
+                e.settings.mirror_y = rnd(4) == 0;
+                e.settings.paint = [Paint::Solid, Paint::Dither, Paint::Shade][rnd(3) as usize];
+                e.settings.fill = [FillStyle::Solid, FillStyle::Dither, FillStyle::Gradient][rnd(3) as usize];
+                e.settings.smooth = rnd(2) == 0;
+                e.settings.fill_connected = rnd(2) == 0;
+                e.settings.select = [SelectKind::Rectangle, SelectKind::Lasso, SelectKind::SameColor][rnd(3) as usize];
+                e.settings.combine = [Combine::Replace, Combine::Add, Combine::Subtract][rnd(3) as usize];
+                if rnd(20) == 0 {
+                    e.take_brush();
+                } else if rnd(10) == 0 {
+                    e.settings.stamp = None;
+                }
+                match rnd(42) {
                     0 => e.run(Command::Delete),
                     1 => e.run(Command::Deselect),
                     2 => e.run(Command::Nudge(rnd(20) - 10, rnd(20) - 10)),
@@ -1407,6 +1926,22 @@ mod tests {
                         let scope = [Scope::Layer, Scope::Frame, Scope::Everything][rnd(3) as usize];
                         let from = *e.doc().used_colors().first().unwrap_or(&RED);
                         e.run(Command::ReplaceColor { from, to: BLUE, scope, palette: rnd(2) == 0 })
+                    }
+                    36 => e.run(Command::InvertSelection),
+                    37 => e.run(Command::Outline {
+                        color: RED,
+                        inside: rnd(2) == 0,
+                        corners: rnd(2) == 0,
+                        everywhere: rnd(2) == 0,
+                    }),
+                    38..=41 => {
+                        if let Some((frame, angle)) = e.begin_transform(rnd(2) == 0) {
+                            for _ in 0..3 {
+                                let (w, h) = (frame.w + rnd(20) - 10, frame.h + rnd(20) - 10);
+                                e.set_transform(Rect { w, h, ..frame }, angle + rnd(700) as f32 / 100.0);
+                            }
+                            e.release();
+                        }
                     }
                     31 => e.run(Command::SetPalette(e.doc().used_colors())),
                     _ => stroke(&mut e, Tool::Pencil, &points),

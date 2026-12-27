@@ -748,13 +748,397 @@ fn everything_fits_the_smallest_window() {
     let quit = ui.get_by_label_contains("Quit").rect();
     assert!(window.contains_rect(quit), "{quit}");
     press(&mut ui, Modifiers::NONE, Key::Escape);
-    ui.state_mut().dialog = Some(Dialog::Shortcuts);
+    ui.state_mut().dialog = Some(Dialog::Shortcuts { choosing: None, note: String::new() });
     ui.run_steps(5);
     let close = ui.get_by_label("Close").rect();
     assert!(window.contains_rect(close), "{close}");
     if let Some(folder) = std::env::var_os("PIXEL_SHOTS").map(PathBuf::from) {
         ui.render().unwrap().save(folder.join("small.png")).unwrap();
     }
+}
+
+const CTRL_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+
+/// Every drawn pixel.
+fn drawn(ui: &Ui) -> Vec<(i32, i32)> {
+    let (w, h) = size(ui);
+    let all = (0..h as i32).flat_map(|y| (0..w as i32).map(move |x| (x, y)));
+    all.filter(|&(x, y)| color(ui, x, y).a > 0).collect()
+}
+
+fn say(ui: &mut Ui, text: &str) {
+    ui.event(egui::Event::Text(text.into()));
+    ui.run_steps(2);
+}
+
+#[test]
+fn commands_can_be_found_by_typing() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    let run = |ui: &mut Ui, text: &str| {
+        press(ui, Modifiers::COMMAND, Key::K);
+        say(ui, text);
+        press(ui, Modifiers::NONE, Key::Enter);
+    };
+    run(&mut ui, "circle");
+    let app = ui.state();
+    assert_eq!((app.tool, app.editor.settings.shape), (Tool::Shape, pixel_core::ShapeKind::Ellipse));
+    assert!(app.dialog.is_none());
+    run(&mut ui, "canvas s");
+    assert!(matches!(ui.state().dialog, Some(Dialog::Size(_))), "Enter only opened it");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    run(&mut ui, "nothing like this");
+    assert!(ui.query_by_label_contains("Nothing found").is_some());
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert!(ui.state().dialog.is_none());
+
+    // With arrows, and with the mouse.
+    click(&mut ui, "Find a command");
+    say(&mut ui, "mirror");
+    press(&mut ui, Modifiers::NONE, Key::ArrowDown);
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    let mirrored = |ui: &Ui| (ui.state().editor.settings.mirror_x, ui.state().editor.settings.mirror_y);
+    assert_eq!(mirrored(&ui), (false, true));
+    press(&mut ui, Modifiers::COMMAND, Key::K);
+    say(&mut ui, "canvas in");
+    click(&mut ui, "Fit canvas in window");
+    run(&mut ui, "mirror");
+    assert_eq!(mirrored(&ui), (true, true));
+    run(&mut ui, "light");
+    assert!(!ui.state().prefs.dark);
+}
+
+#[test]
+fn every_command_can_be_run() {
+    let home = home();
+    for e in crate::actions::ENTRIES {
+        let mut ui = three_frames(home.path());
+        press(&mut ui, Modifiers::COMMAND, Key::K);
+        say(&mut ui, e.name);
+        ui.run_steps(2);
+        if e.action != crate::actions::Action::Search {
+            press(&mut ui, Modifiers::NONE, Key::Enter);
+        }
+        ui.run_steps(2);
+    }
+}
+
+#[test]
+fn shortcuts_can_be_changed() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    menu(&mut ui, "Keyboard and mouse…");
+    let row = |ui: &mut Ui, name: &str| {
+        ui.get_by_label(name).scroll_to_me();
+        ui.run_steps(30);
+        click(ui, name);
+    };
+    row(&mut ui, "Shortcut for Ellipse");
+    press(&mut ui, Modifiers::SHIFT, Key::ShiftLeft);
+    assert!(ui.query_by_label_contains("Press the new keys").is_some(), "Shift alone is not a shortcut");
+    press(&mut ui, Modifiers::NONE, Key::E);
+    assert!(ui.query_by_label_contains("“Eraser” has no shortcut now").is_some());
+    row(&mut ui, "Shortcut for Pixel grid");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert!(ui.state().dialog.is_some(), "Escape only stops waiting");
+    row(&mut ui, "Shortcut for Trim empty edges");
+    press(&mut ui, CTRL_SHIFT, Key::T);
+    click(&mut ui, "Close");
+    let ellipse = |ui: &Ui| ui.state().editor.settings.shape == pixel_core::ShapeKind::Ellipse;
+    press(&mut ui, Modifiers::NONE, Key::E);
+    assert!(ui.state().tool == Tool::Shape && ellipse(&ui));
+    press(&mut ui, Modifiers::NONE, Key::B);
+    drag(&mut ui, &[(3, 3)]);
+    press(&mut ui, CTRL_SHIFT, Key::T);
+    assert_eq!(size(&ui), (1, 1));
+    ui.state_mut().recovery.finish();
+    drop(ui);
+
+    // Still so the next time.
+    let mut ui = start(home.path(), None);
+    press(&mut ui, Modifiers::NONE, Key::E);
+    assert!(ellipse(&ui));
+    menu(&mut ui, "Keyboard and mouse…");
+    click(&mut ui, "Use the standard keys");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    press(&mut ui, Modifiers::NONE, Key::E);
+    assert_eq!(ui.state().tool, Tool::Eraser);
+}
+
+#[test]
+fn drawing_can_be_mirrored() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    press(&mut ui, Modifiers::NONE, Key::X);
+    drag(&mut ui, &[(2, 3), (4, 3)]);
+    assert_eq!(drawn(&ui), [(2, 3), (3, 3), (4, 3), (27, 3), (28, 3), (29, 3)]);
+    click(&mut ui, "Mirror top and bottom");
+    drag_with(&mut ui, PointerButton::Secondary, Modifiers::NONE, &[(2, 3), (4, 3)]);
+    assert_eq!(drawn(&ui), []);
+    drag(&mut ui, &[(0, 0)]);
+    assert_eq!(drawn(&ui), [(0, 0), (31, 0), (0, 31), (31, 31)]);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(drawn(&ui), []);
+}
+
+#[test]
+fn dithering_and_shading() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    press(&mut ui, Modifiers::NONE, Key::D);
+    drag(&mut ui, &[(0, 0), (15, 0)]);
+    assert_eq!(drawn(&ui).len(), 8);
+    click(&mut ui, "A quarter of the pixels");
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    click(&mut ui, "Fill");
+    click(&mut ui, "Dither");
+    drag(&mut ui, &[(5, 5)]);
+    assert_eq!(drawn(&ui).len(), 32 * 32 / 4);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+
+    // Shading walks along the palette, and the right button goes the other way.
+    click(&mut ui, "#38b764");
+    press(&mut ui, Modifiers::NONE, Key::B);
+    drag(&mut ui, &[(2, 2), (9, 2)]);
+    press(&mut ui, Modifiers::NONE, Key::S);
+    let light = |ui: &Ui, x| {
+        let c = color(ui, x, 2);
+        assert!(ui.state().editor.doc().palette.contains(&c));
+        c.r as i32 + c.g as i32 + c.b as i32
+    };
+    let before = light(&ui, 5);
+    drag(&mut ui, &[(5, 2)]);
+    drag_with(&mut ui, PointerButton::Secondary, Modifiers::NONE, &[(7, 2)]);
+    assert!(light(&ui, 5) < before && light(&ui, 7) > before && light(&ui, 6) == before);
+    click(&mut ui, "Lighter");
+    drag(&mut ui, &[(6, 2)]);
+    assert_eq!(light(&ui, 6), light(&ui, 7));
+}
+
+#[test]
+fn gradients_go_to_a_second_colour() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    press(&mut ui, Modifiers::SHIFT, Key::G);
+    assert_eq!((ui.state().tool, ui.state().editor.settings.fill), (Tool::Fill, pixel_core::FillStyle::Gradient));
+    click(&mut ui, "#b13e53");
+    ui.get_by_label_contains("Gradient to").click();
+    ui.run_steps(3);
+    click(&mut ui, "Use #3b5dc9");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    drag(&mut ui, &[(0, 10), (31, 10)]);
+    let (red, blue) = (Color::rgb(0xb1, 0x3e, 0x53), Color::rgb(0x3b, 0x5d, 0xc9));
+    assert_eq!((color(&ui, 0, 0), color(&ui, 31, 31)), (red, blue));
+    let reds = |ui: &Ui, x| (0..32).filter(|&y| color(ui, x, y) == red).count();
+    let count: Vec<_> = [4, 12, 20, 28].iter().map(|&x| reds(&ui, x)).collect();
+    assert!(count.is_sorted_by(|a, b| a >= b) && count[0] > count[3], "{count:?}");
+    assert!(drawn(&ui).iter().all(|&(x, y)| [red, blue].contains(&color(&ui, x, y))));
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    click(&mut ui, "Smooth");
+    drag(&mut ui, &[(0, 10), (31, 10)]);
+    assert!(![red, blue].contains(&color(&ui, 16, 0)));
+}
+
+#[test]
+fn selections_of_any_shape() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    click(&mut ui, "Shape");
+    click(&mut ui, "Rectangle");
+    click(&mut ui, "Filled");
+    drag(&mut ui, &[(4, 4), (11, 11)]);
+    click(&mut ui, "#b13e53");
+    drag(&mut ui, &[(20, 4), (23, 7)]);
+    let count = |ui: &Ui| ui.state().editor.selected().map_or(0, |s| s.points().count());
+
+    press(&mut ui, Modifiers::NONE, Key::W);
+    drag(&mut ui, &[(5, 5)]);
+    assert_eq!(count(&ui), 64);
+    drag_with(&mut ui, PointerButton::Primary, Modifiers::SHIFT, &[(20, 4)]);
+    assert_eq!(count(&ui), 64 + 16);
+    drag_with(&mut ui, PointerButton::Primary, Modifiers::COMMAND, &[(5, 5)]);
+    assert_eq!(count(&ui), 16);
+    press(&mut ui, CTRL_SHIFT, Key::I);
+    assert_eq!(count(&ui), 32 * 32 - 16);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+
+    // A triangle: the corner opposite the long side stays out.
+    press(&mut ui, Modifiers::NONE, Key::Q);
+    drag(&mut ui, &[(4, 4), (11, 4), (4, 11), (4, 4)]);
+    let s = ui.state().editor.selected().unwrap();
+    assert!(s.contains(Point { x: 5, y: 5 }) && !s.contains(Point { x: 10, y: 10 }));
+    press(&mut ui, Modifiers::NONE, Key::Delete);
+    assert_eq!((color(&ui, 5, 5).a, color(&ui, 10, 10).a), (0, 255));
+    // The same with the button instead of a held key.
+    click(&mut ui, "Take away from selection (Ctrl)");
+    click(&mut ui, "Rectangle");
+    drag(&mut ui, &[(0, 0), (31, 5)]);
+    assert_eq!(ui.state().editor.selection().unwrap().y, 6);
+}
+
+/// Where a handle is, given the corner of the selection it sits at.
+fn handle(ui: &Ui, x: f32, y: f32, away: egui::Vec2) -> egui::Pos2 {
+    let s = ui.state().editor.selection().unwrap();
+    let cell = at(ui, 1, 0).x - at(ui, 0, 0).x;
+    let zero = at(ui, 0, 0) - egui::Vec2::splat(cell / 2.0);
+    zero + vec2(s.x as f32 + s.w as f32 * x, s.y as f32 + s.h as f32 * y) * cell + away
+}
+
+#[test]
+fn selections_can_be_stretched_and_turned() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    drag(&mut ui, &[(10, 10), (13, 10)]);
+    drag(&mut ui, &[(10, 11)]);
+    press(&mut ui, Modifiers::NONE, Key::M);
+    drag(&mut ui, &[(10, 10), (13, 13)]);
+    let before = drawn(&ui);
+    let cell = at(&ui, 1, 0).x - at(&ui, 0, 0).x;
+
+    let corner = handle(&ui, 1.0, 1.0, vec2(6.0, 6.0));
+    drag_between(&mut ui, corner, corner + vec2(4.0, 4.0) * cell);
+    let s = ui.state().editor.selection().unwrap();
+    assert_eq!((s.x, s.y, s.w, s.h), (10, 10, 8, 8));
+    assert_eq!(drawn(&ui).len(), before.len() * 4);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(drawn(&ui), before, "one step to undo");
+
+    // From the top left, the bottom right stays. Escape puts it all back.
+    let corner = handle(&ui, 0.0, 0.0, vec2(-6.0, -6.0));
+    ui.drag_at(corner);
+    ui.step();
+    ui.hover_at(corner - vec2(2.0, 2.0) * cell);
+    ui.run_steps(2);
+    let s = ui.state().editor.selection().unwrap();
+    assert_eq!((s.x, s.y, s.right(), s.bottom()), (8, 8, 14, 14));
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    ui.hover_at(corner - vec2(3.0, 3.0) * cell);
+    ui.step();
+    ui.drop_at(corner);
+    ui.run_steps(2);
+    assert_eq!(drawn(&ui), before);
+
+    // A quarter turn, by going from above the selection to its right.
+    let turn = handle(&ui, 0.5, 0.0, vec2(0.0, -28.0));
+    let middle = handle(&ui, 0.5, 0.5, vec2(0.0, 0.0));
+    let far = middle.y - turn.y;
+    drag_between(&mut ui, turn, middle + vec2(far, 0.0));
+    assert_eq!(drawn(&ui), [(12, 10), (13, 10), (13, 11), (13, 12), (13, 13)]);
+    press(&mut ui, Modifiers::COMMAND, Key::Z);
+    assert_eq!(drawn(&ui), before);
+}
+
+#[test]
+fn artwork_can_become_a_brush() {
+    let home = home();
+    let mut ui = start(home.path(), None);
+    drag(&mut ui, &[(1, 1)]);
+    click(&mut ui, "#b13e53");
+    drag(&mut ui, &[(2, 1)]);
+    press(&mut ui, Modifiers::COMMAND, Key::B);
+    assert!(ui.state().notice.as_ref().unwrap().0.starts_with("Select a drawing"));
+    press(&mut ui, Modifiers::NONE, Key::M);
+    drag(&mut ui, &[(1, 1), (2, 1)]);
+    click(&mut ui, "More for the selection");
+    ui.get_by_label_contains("Make a brush").click();
+    ui.run_steps(3);
+    assert_eq!((ui.state().tool, ui.state().editor.selection()), (Tool::Pencil, None));
+    drag(&mut ui, &[(10, 10)]);
+    let (ink, red, blue) = (Color::rgb(0x1a, 0x1c, 0x2c), Color::rgb(0xb1, 0x3e, 0x53), Color::rgb(0x3b, 0x5d, 0xc9));
+    assert_eq!((color(&ui, 10, 10), color(&ui, 11, 10)), (ink, red));
+    click(&mut ui, "My colour");
+    click(&mut ui, "#3b5dc9");
+    drag(&mut ui, &[(10, 12)]);
+    assert_eq!((color(&ui, 10, 12), color(&ui, 11, 12)), (blue, blue));
+    click(&mut ui, "Normal brush");
+    drag(&mut ui, &[(10, 14)]);
+    assert_eq!((color(&ui, 10, 14), color(&ui, 11, 14).a), (blue, 0));
+}
+
+#[test]
+fn outlines_can_be_added() {
+    let home = home();
+    let mut ui = three_frames(home.path());
+    for _ in 0..3 {
+        press(&mut ui, Modifiers::NONE, Key::M);
+        press(&mut ui, Modifiers::COMMAND, Key::A);
+        press(&mut ui, Modifiers::NONE, Key::ArrowDown);
+        press(&mut ui, Modifiers::NONE, Key::Escape);
+        press(&mut ui, Modifiers::NONE, Key::Period);
+    }
+    let red = Color::rgb(0xb1, 0x3e, 0x53);
+    let reds = |ui: &Ui| drawn(ui).into_iter().filter(|&(x, y)| color(ui, x, y) == red).count();
+    for (everywhere, others) in [(true, 4), (false, 0)] {
+        menu(&mut ui, "Add outline…");
+        click(&mut ui, "Use #b13e53");
+        if !everywhere {
+            click(&mut ui, "In every frame");
+        }
+        press(&mut ui, Modifiers::NONE, Key::Enter);
+        assert_eq!(reds(&ui), 4);
+        press(&mut ui, Modifiers::NONE, Key::Period);
+        assert_eq!(reds(&ui), others);
+        press(&mut ui, Modifiers::NONE, Key::Comma);
+        press(&mut ui, Modifiers::COMMAND, Key::Z);
+        assert_eq!(reds(&ui), 0);
+    }
+}
+
+#[test]
+fn tool_options_fit_the_smallest_window() {
+    use crate::actions::Action;
+    use pixel_core::{FillStyle, Paint, SelectKind, ShapeKind};
+    let home = home();
+    let mut ui = start(home.path(), None);
+    ui.set_size(vec2(720.0, 480.0));
+    ui.run_steps(3);
+    let right = ui.get_by_label("Current colour").rect().left() - 8.0;
+    let check = |ui: &mut Ui, what: &str, last: &str| {
+        ui.run_steps(3);
+        let rect = ui.get_by_label(last).rect();
+        assert!(rect.right() <= right, "{what}: {last} {rect} {right}");
+    };
+    ui.state_mut().editor.settings.size = 32;
+    for action in [
+        Action::Paint(Paint::Solid),
+        Action::Paint(Paint::Dither),
+        Action::Paint(Paint::Shade),
+        Action::Tool(Tool::Eraser),
+        Action::Fill(FillStyle::Solid),
+        Action::Fill(FillStyle::Dither),
+        Action::Shape(ShapeKind::Rectangle),
+    ] {
+        ui.state_mut().act(action);
+        check(&mut ui, &format!("{action:?}"), "Mirror top and bottom");
+    }
+    ui.state_mut().act(Action::Fill(FillStyle::Gradient));
+    check(&mut ui, "gradient", "Connected area only");
+    drag(&mut ui, &[(1, 1), (20, 20)]);
+    for kind in [SelectKind::Rectangle, SelectKind::Lasso, SelectKind::SameColor] {
+        ui.state_mut().act(Action::Select(kind));
+        press(&mut ui, Modifiers::COMMAND, Key::A);
+        check(&mut ui, "select", "Deselect");
+    }
+    press(&mut ui, Modifiers::COMMAND, Key::B);
+    for paint in [Paint::Solid, Paint::Dither, Paint::Shade] {
+        ui.state_mut().act(Action::Paint(paint));
+        check(&mut ui, "own brush", "Mirror top and bottom");
+    }
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
+    press(&mut ui, Modifiers::COMMAND, Key::K);
+    ui.run_steps(3);
+    let last = ui.get_by_label("Quit").rect();
+    assert!(last.top() > window.bottom(), "the list scrolls");
+    let near = ui.get_by_label("Shade with pencil").rect();
+    assert!(window.contains_rect(near), "{near}");
+    if let Some(folder) = std::env::var_os("PIXEL_SHOTS").map(PathBuf::from) {
+        ui.render().unwrap().save(folder.join("small-search.png")).unwrap();
+    }
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    ui.state_mut().act(Action::Outline);
+    ui.run_steps(5);
+    let button = ui.get_by_label("Cancel").rect();
+    assert!(window.contains_rect(button), "{button}");
 }
 
 /// `PIXEL_SHOTS=folder cargo test -p smolotl shots` saves pictures of the app.
@@ -791,7 +1175,7 @@ fn shots() {
     press(&mut ui, Modifiers::COMMAND, Key::E);
     shoot(&mut ui, "export.png");
     press(&mut ui, Modifiers::NONE, Key::Escape);
-    ui.state_mut().dialog = Some(Dialog::Shortcuts);
+    ui.state_mut().dialog = Some(Dialog::Shortcuts { choosing: None, note: String::new() });
     ui.run_steps(3);
     shoot(&mut ui, "keys.png");
     press(&mut ui, Modifiers::NONE, Key::Escape);
@@ -850,5 +1234,64 @@ fn shots() {
     answer(&mut ui, Ask::Sheet, Some(folder.join("slime.png")));
     ui.run_steps(3);
     shoot(&mut ui, "sheet.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    press(&mut ui, Modifiers::COMMAND, Key::K);
+    shoot(&mut ui, "search-all.png");
+    say(&mut ui, "mirr");
+    shoot(&mut ui, "search.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    menu(&mut ui, "Add outline…");
+    shoot(&mut ui, "outline.png");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
     ui.state_mut().export_to(&folder.join("slime.gif"), &Export { kind: Kind::Gif, scale: 8, ..sheet });
+}
+
+/// `PIXEL_SHOTS=folder cargo test -p smolotl drawing_shots`
+#[test]
+fn drawing_shots() {
+    let Some(folder) = std::env::var_os("PIXEL_SHOTS").map(PathBuf::from) else { return };
+    let home = home();
+    let mut ui = start(home.path(), None);
+    let shoot = |ui: &mut Ui, name: &str| ui.render().unwrap().save(folder.join(name)).unwrap();
+    // A night sky with a mirrored pot in front.
+    press(&mut ui, Modifiers::SHIFT, Key::G);
+    click(&mut ui, "#29366f");
+    ui.state_mut().editor.settings.second = Color::rgb(0xef, 0x7d, 0x57);
+    drag(&mut ui, &[(16, 4), (16, 28)]);
+    shoot(&mut ui, "gradient.png");
+    click(&mut ui, "Add layer");
+    press(&mut ui, Modifiers::NONE, Key::X);
+    press(&mut ui, Modifiers::NONE, Key::B);
+    click(&mut ui, "#38b764");
+    drag(&mut ui, &[(12, 9), (13, 12), (8, 17), (8, 23), (12, 27), (15, 27)]);
+    drag(&mut ui, &[(12, 9), (15, 9)]);
+    click(&mut ui, "Fill");
+    click(&mut ui, "Plain colour");
+    drag(&mut ui, &[(15, 20)]);
+    press(&mut ui, Modifiers::NONE, Key::X);
+    press(&mut ui, Modifiers::NONE, Key::S);
+    ui.state_mut().editor.settings.size = 5;
+    drag(&mut ui, &[(21, 17), (22, 23), (17, 26)]);
+    ui.state_mut().editor.settings.size = 3;
+    drag_with(&mut ui, PointerButton::Secondary, Modifiers::NONE, &[(11, 17), (11, 20)]);
+    press(&mut ui, Modifiers::NONE, Key::X);
+    shoot(&mut ui, "shade.png");
+    press(&mut ui, Modifiers::NONE, Key::X);
+    press(&mut ui, Modifiers::NONE, Key::W);
+    ui.state_mut().editor.settings.fill_connected = false;
+    drag(&mut ui, &[(11, 23)]);
+    shoot(&mut ui, "wand.png");
+    press(&mut ui, Modifiers::COMMAND, Key::A);
+    ui.state_mut().editor.settings.select = pixel_core::SelectKind::Rectangle;
+    drag(&mut ui, &[(30, 1)]);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    drag(&mut ui, &[(7, 8), (24, 27)]);
+    let turn = handle(&ui, 0.5, 0.0, vec2(0.0, -28.0));
+    drag_between(&mut ui, turn, turn + vec2(90.0, 20.0));
+    shoot(&mut ui, "turned.png");
+    press(&mut ui, Modifiers::COMMAND, Key::B);
+    let spot = at(&ui, 16, 16);
+    ui.hover_at(spot);
+    ui.run_steps(2);
+    shoot(&mut ui, "brush.png");
 }

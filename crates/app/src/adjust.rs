@@ -149,24 +149,12 @@ impl Replace {
         });
         let which = ["Choose the colour to replace:", "Choose the new colour:"][self.active];
         ui.colored_label(t.dim, which);
-        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-            // The colours in use may not be in the palette, and the other way round.
-            let mut colors = if self.active == 0 { self.used.clone() } else { doc.palette.clone() };
-            if !colors.contains(&self.colors[self.active]) {
-                colors.push(self.colors[self.active]);
-            }
-            for row in colors.chunks(10) {
-                ui.horizontal(|ui| {
-                    for &c in row.iter().filter(|c| c.a != 0) {
-                        let chosen = c == self.colors[self.active];
-                        if app.swatch(ui, c, &format!("Use {}", c.to_hex()), chosen, Vec2::splat(28.0)).clicked() {
-                            self.colors[self.active] = c;
-                        }
-                    }
-                });
-            }
-        });
+        // The colours in use may not be in the palette, and the other way round.
+        if self.active == 0 {
+            swatches(ui, app, &self.used, &mut self.colors[0]);
+        } else {
+            palette_picker(ui, app, &mut self.colors[1]);
+        }
         if self.active == 1 && ui.selectable_label(self.colors[1].a == 0, "Nothing (erase)").clicked() {
             self.colors[1] = Color::CLEAR;
         }
@@ -186,6 +174,66 @@ impl Replace {
         let [from, to] = self.colors;
         Command::ReplaceColor { from, to, scope: self.scope, palette: self.palette }
     }
+}
+
+// ---- outline ----
+
+pub struct Outline {
+    color: Color,
+    inside: bool,
+    corners: bool,
+    everywhere: bool,
+}
+
+impl Outline {
+    pub fn new(color: Color) -> Self {
+        Outline { color, inside: false, corners: false, everywhere: true }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, app: &App, t: &Theme) {
+        let doc = app.editor.doc();
+        ui.heading("Add outline");
+        ui.colored_label(t.dim, format!("Around everything on {}.", app.editor.current_layer().name));
+        palette_picker(ui, app, &mut self.color);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.inside, false, "Outside");
+            ui.selectable_value(&mut self.inside, true, "Inside");
+            ui.checkbox(&mut self.corners, "Fill corners").on_hover_text("Makes a heavier line");
+        });
+        if doc.frames.len() > 1 {
+            ui.checkbox(&mut self.everywhere, "In every frame");
+        }
+    }
+
+    pub fn command(&self) -> Command {
+        let Outline { color, inside, corners, everywhere } = *self;
+        Command::Outline { color, inside, corners, everywhere }
+    }
+}
+
+/// The palette, to choose one colour from.
+pub fn palette_picker(ui: &mut Ui, app: &App, color: &mut Color) {
+    let mut colors = app.editor.doc().palette.clone();
+    if color.a != 0 && !colors.contains(color) {
+        colors.push(*color);
+    }
+    swatches(ui, app, &colors, color);
+}
+
+fn swatches(ui: &mut Ui, app: &App, colors: &[Color], chosen: &mut Color) {
+    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+        for row in colors.chunks(10) {
+            ui.horizontal(|ui| {
+                for &c in row.iter().filter(|c| c.a != 0) {
+                    let name = format!("Use {}", c.to_hex());
+                    if app.swatch(ui, c, &name, c == *chosen, Vec2::splat(28.0)).clicked() {
+                        *chosen = c;
+                    }
+                }
+            });
+        }
+    });
 }
 
 // ---- sprite sheets ----

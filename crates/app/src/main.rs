@@ -6,6 +6,7 @@ mod adjust;
 mod app;
 mod canvas;
 mod clipboard;
+mod commands;
 mod dialogs;
 mod export;
 mod icons;

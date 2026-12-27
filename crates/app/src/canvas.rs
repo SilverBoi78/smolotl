@@ -5,13 +5,18 @@ use eframe::egui::{
     self, Color32, ColorImage, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2,
     vec2,
 };
-use pixel_core::{Color, Compositor, Editor, FrameId, Point, Tool};
+use pixel_core::{Clip, Color, Combine, Compositor, Editor, FrameId, Held, Paint, Point, Selection, Tool};
+use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 /// Screen pixels per canvas pixel. Whole numbers above 1, so pixels stay even.
 const ZOOMS: [f32; 21] = [
     0.125, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 28.0, 32.0, 40.0, 48.0, 64.0,
     96.0,
 ];
+
+/// How far the turning handle is above the others.
+const TURN_GAP: f32 = 22.0;
 
 const FULL: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1.0, 1.0) };
 
@@ -34,6 +39,24 @@ pub enum Refused {
     HiddenLayer,
 }
 
+/// What a dragged handle does to the selection.
+#[derive(Clone, Copy, PartialEq)]
+enum Handle {
+    /// Which edges move: -1 left or top, 1 right or bottom, 0 neither.
+    Stretch(i32, i32),
+    Turn,
+}
+
+struct HandleDrag {
+    handle: Handle,
+    start: Pos2,
+    frame: pixel_core::Rect,
+    angle: f32,
+}
+
+/// Lines between pixel corners.
+type Lines = Vec<(Point, Point)>;
+
 pub struct Canvas {
     zoom: f32,
     pan: Vec2,
@@ -47,6 +70,11 @@ pub struct Canvas {
     checker: TextureHandle,
     compositor: Compositor,
     button: Option<PointerButton>,
+    handle: Option<HandleDrag>,
+    /// Outline of the last selection shown that is not a rectangle.
+    outline: Option<(Arc<[bool]>, Lines)>,
+    /// Picture of the brush made from artwork.
+    stamp: Option<(Arc<Clip>, TextureHandle)>,
     /// Canvas pixel under the pointer.
     pub hover: Option<Point>,
 }
@@ -66,6 +94,9 @@ impl Canvas {
             checker: ctx.load_texture("checker", ColorImage::new([2, 2], vec![a, b, b, a]), options),
             compositor: Compositor::default(),
             button: None,
+            handle: None,
+            outline: None,
+            stamp: None,
             hover: None,
         }
     }
@@ -135,7 +166,7 @@ impl Canvas {
         let wrap = |p: Point| Point { x: p.x.rem_euclid(w), y: p.y.rem_euclid(h) };
         let hover_pixel = hover.map(to_pixel).map(|p| if view.repeat { wrap(p) } else { p });
         self.hover = hover_pixel.filter(|&p| editor.doc().contains(p));
-        let refused = self.draw_with_pointer(&ctx, &response, editor, view, to_pixel);
+        let refused = self.draw_with_pointer(&ctx, &response, editor, view, to_pixel, (rect.min, cell));
 
         self.upload(&ctx, editor, view);
         let painter = ui.painter_at(area);
@@ -162,9 +193,28 @@ impl Canvas {
         if view.repeat {
             dashes(&painter, rect);
         }
-        if let Some(s) = editor.selection().filter(|_| view.playing.is_none()) {
-            let at = |x: i32, y: i32| rect.min + vec2(x as f32, y as f32) * cell;
-            dashes(&painter, Rect::from_min_max(at(s.x, s.y), at(s.right(), s.bottom())));
+        self.mirror_lines(&painter, editor, tool, rect, theme);
+        if let Some(s) = editor.selected().filter(|_| view.playing.is_none()) {
+            self.selection_outline(&painter, s, rect.min, cell);
+            if tool == Tool::Select && editor.settings.combine == Combine::Replace {
+                let busy = editor.is_drawing();
+                for (handle, at) in handles(on_screen(s.bounds(), rect.min, cell)).into_iter().filter(|_| !busy) {
+                    if handle == Handle::Turn {
+                        painter.vline(at.x, at.y..=at.y + TURN_GAP, Stroke::new(1.0, theme.text));
+                        painter.circle(at, 5.0, theme.accent, Stroke::new(1.0, Color32::BLACK));
+                        continue;
+                    }
+                    let r = Rect::from_center_size(at, Vec2::splat(7.0));
+                    painter.rect_filled(r, 0.0, Color32::WHITE);
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
+                }
+            }
+        }
+        if let Some(path) = editor.lasso_path() {
+            let points: Vec<Pos2> =
+                path.iter().map(|p| rect.min + vec2(p.x as f32 + 0.5, p.y as f32 + 0.5) * cell).collect();
+            painter.line(points.clone(), Stroke::new(3.0, Color32::BLACK));
+            painter.line(points, Stroke::new(1.0, Color32::WHITE));
         }
         self.cursor(&ctx, &painter, &response, editor, tool, hover.map(to_pixel), rect.min, cell);
         refused
@@ -200,14 +250,16 @@ impl Canvas {
         editor: &mut Editor,
         view: &View,
         to_pixel: impl Fn(Pos2) -> Point,
+        (origin, cell): (Pos2, f32),
     ) -> Option<Refused> {
         let tool = view.tool;
         let mut refused = None;
         let space = ctx.input(|i| i.key_down(egui::Key::Space));
         let menu_open = egui::Popup::is_any_open(ctx);
         // Every event, not just the latest position, so fast strokes stay smooth.
-        for event in ctx.input(|i| i.events.clone()) {
-            match event {
+        let events = ctx.input(|i| i.events.clone());
+        for (i, event) in events.iter().enumerate() {
+            match *event {
                 egui::Event::PointerButton { pos, button, pressed: true, modifiers } => {
                     if self.button.is_some() || !response.hovered() || !self.area.contains(pos) {
                         continue;
@@ -223,7 +275,7 @@ impl Canvas {
                     let used = match button {
                         PointerButton::Primary if modifiers.alt => Tool::Picker,
                         PointerButton::Primary => tool,
-                        PointerButton::Secondary if matches!(tool, Tool::Pencil | Tool::Eraser) => Tool::Eraser,
+                        PointerButton::Secondary if matches!(tool, Tool::Pencil | Tool::Eraser) => tool,
                         _ => continue,
                     };
                     if view.playing.is_some() {
@@ -236,13 +288,34 @@ impl Canvas {
                     }
                     ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
                     self.button = Some(button);
-                    editor.press(used, to_pixel(pos), modifiers.shift);
+                    let held = Held {
+                        shift: modifiers.shift,
+                        ctrl: modifiers.command,
+                        right: button == PointerButton::Secondary,
+                    };
+                    let plain = used == Tool::Select && held == Held::default();
+                    if let Some(handle) = self.handle_at(pos, editor, origin, cell).filter(|_| plain)
+                        && let Some((frame, angle)) = editor.begin_transform(handle == Handle::Turn)
+                    {
+                        self.handle = Some(HandleDrag { handle, start: pos, frame, angle });
+                        continue;
+                    }
+                    editor.press(used, to_pixel(pos), held);
+                }
+                egui::Event::PointerMoved(pos) if self.handle.is_some() => {
+                    // Turning a large selection takes a while, and only its last position shows.
+                    if matches!(events.get(i + 1), Some(egui::Event::PointerMoved(_))) {
+                        continue;
+                    }
+                    let drag = self.handle.as_ref().unwrap();
+                    let (frame, angle) = drag.to(pos, origin, cell, ctx.input(|i| i.modifiers.shift));
+                    editor.set_transform(frame, angle);
                 }
                 egui::Event::PointerMoved(pos) if self.button.is_some() => {
                     editor.drag(to_pixel(pos), ctx.input(|i| i.modifiers.shift));
                 }
                 egui::Event::PointerButton { button, pressed: false, .. } if self.button == Some(button) => {
-                    self.button = None;
+                    (self.button, self.handle) = (None, None);
                     editor.release();
                 }
                 _ => {}
@@ -250,10 +323,55 @@ impl Canvas {
         }
         // The release can get lost, for example when a system dialog takes over.
         if self.button.is_some_and(|b| !ctx.input(|i| i.pointer.button_down(b))) {
-            self.button = None;
+            (self.button, self.handle) = (None, None);
             editor.release();
         }
         refused
+    }
+
+    fn handle_at(&self, pos: Pos2, editor: &Editor, origin: Pos2, cell: f32) -> Option<Handle> {
+        let area = editor.selection().filter(|_| editor.settings.combine == Combine::Replace)?;
+        let all = handles(on_screen(area, origin, cell)).into_iter();
+        let near = all.map(|(h, at)| (h, at.distance(pos))).filter(|(_, d)| *d <= 9.0);
+        near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(h, _)| h)
+    }
+
+    fn selection_outline(&mut self, painter: &egui::Painter, s: &Selection, origin: Pos2, cell: f32) {
+        let area = on_screen(s.bounds(), origin, cell);
+        let Some(mask) = s.mask() else { return dashes(painter, area) };
+        if !self.outline.as_ref().is_some_and(|(old, _)| Arc::ptr_eq(old, mask)) {
+            self.outline = Some((mask.clone(), s.edges()));
+        }
+        let lines = &self.outline.as_ref().unwrap().1;
+        // Thousands of tiny lines are drawn plainly, to stay quick.
+        let detailed = lines.len() < 2000;
+        for (a, b) in lines {
+            let at = |p: &Point| area.min + vec2(p.x as f32, p.y as f32) * cell;
+            let ends = [at(a), at(b)];
+            if !painter.clip_rect().intersects(Rect::from_two_pos(ends[0], ends[1]).expand(1.0)) {
+                continue;
+            }
+            painter.line_segment(ends, Stroke::new(1.0, Color32::BLACK));
+            if detailed {
+                painter.extend(egui::Shape::dashed_line(&ends, Stroke::new(1.0, Color32::WHITE), 4.0, 4.0));
+            }
+        }
+    }
+
+    /// Shows where drawing is mirrored.
+    fn mirror_lines(&self, painter: &egui::Painter, editor: &Editor, tool: Tool, rect: Rect, theme: &Theme) {
+        let s = &editor.settings;
+        let draws = matches!(tool, Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Shape);
+        let c = rect.center();
+        for (on, ends) in [
+            (s.mirror_x, [pos2(c.x, rect.top() - 12.0), pos2(c.x, rect.bottom() + 12.0)]),
+            (s.mirror_y, [pos2(rect.left() - 12.0, c.y), pos2(rect.right() + 12.0, c.y)]),
+        ] {
+            if on && draws {
+                painter.line_segment(ends, Stroke::new(1.0, theme.line));
+                painter.extend(egui::Shape::dashed_line(&ends, Stroke::new(1.0, theme.accent), 6.0, 4.0));
+            }
+        }
     }
 
     /// Sends changed parts of the picture to the graphics card.
@@ -279,7 +397,7 @@ impl Canvas {
 
     #[allow(clippy::too_many_arguments)]
     fn cursor(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         painter: &egui::Painter,
         response: &egui::Response,
@@ -294,22 +412,94 @@ impl Canvas {
             return;
         }
         let (space, middle) = ctx.input(|i| (i.key_down(egui::Key::Space), i.pointer.middle_down()));
+        let pointer = response.hover_pos().unwrap_or(origin);
+        let handle = self.handle.as_ref().map(|h| h.handle).or_else(|| self.handle_at(pointer, editor, origin, cell));
         ctx.set_cursor_icon(match tool {
             _ if middle => egui::CursorIcon::Grabbing,
             _ if space => egui::CursorIcon::Grab,
-            Tool::Select if editor.selection().is_some_and(|s| s.contains(at)) => egui::CursorIcon::Move,
+            Tool::Select if handle.is_some() => match handle.unwrap() {
+                Handle::Turn => egui::CursorIcon::AllScroll,
+                Handle::Stretch(0, _) => egui::CursorIcon::ResizeVertical,
+                Handle::Stretch(_, 0) => egui::CursorIcon::ResizeHorizontal,
+                Handle::Stretch(x, y) if x == y => egui::CursorIcon::ResizeNwSe,
+                Handle::Stretch(..) => egui::CursorIcon::ResizeNeSw,
+            },
+            Tool::Select
+                if editor.settings.combine == Combine::Replace && editor.selected().is_some_and(|s| s.contains(at)) =>
+            {
+                egui::CursorIcon::Move
+            }
             _ => egui::CursorIcon::Crosshair,
         });
         // Outline of the pixels the brush will touch.
         if matches!(tool, Tool::Pencil | Tool::Eraser | Tool::Shape) && !space && !middle {
-            let s = editor.settings.size as i32;
-            let half = (s - 1) / 2;
-            let min = origin + vec2((at.x - half) as f32, (at.y - half) as f32) * cell;
-            let r = Rect::from_min_size(min, Vec2::splat(s as f32 * cell));
+            let stamp = editor.settings.stamp.as_ref().filter(|_| tool != Tool::Shape);
+            let size = editor.settings.size as i32;
+            let (w, h) = stamp.map_or((size, size), |c| (c.width as i32, c.height as i32));
+            let min = origin + vec2((at.x - (w - 1) / 2) as f32, (at.y - (h - 1) / 2) as f32) * cell;
+            let r = Rect::from_min_size(min, vec2(w as f32, h as f32) * cell);
+            if let Some(clip) = stamp.filter(|_| tool == Tool::Pencil && editor.settings.paint != Paint::Shade) {
+                if !self.stamp.as_ref().is_some_and(|(old, _)| Arc::ptr_eq(old, clip)) {
+                    let pixels = clip.colors.iter().map(|&c| color32(c)).collect();
+                    let image = ColorImage::new([clip.width, clip.height], pixels);
+                    self.stamp = Some((clip.clone(), ctx.load_texture("brush", image, TextureOptions::NEAREST)));
+                }
+                painter.image(self.stamp.as_ref().unwrap().1.id(), r, FULL, Color32::from_white_alpha(150));
+            }
             painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
             painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
         }
     }
+}
+
+impl HandleDrag {
+    /// The new frame and angle with the pointer at `now`.
+    fn to(&self, now: Pos2, origin: Pos2, cell: f32, regular: bool) -> (pixel_core::Rect, f32) {
+        let f = self.frame;
+        match self.handle {
+            Handle::Turn => {
+                let middle = origin + vec2(f.x as f32 + f.w as f32 / 2.0, f.y as f32 + f.h as f32 / 2.0) * cell;
+                let turned = self.angle + (now - middle).angle() - (self.start - middle).angle();
+                let step = PI / 12.0;
+                (f, if regular { (turned / step).round() * step } else { turned }.rem_euclid(TAU))
+            }
+            Handle::Stretch(x, y) => {
+                let by = (now - self.start) / cell;
+                let mut w = (f.w + by.x.round() as i32 * x).max(1);
+                let mut h = (f.h + by.y.round() as i32 * y).max(1);
+                if regular && x != 0 && y != 0 {
+                    let scale = (w as f32 / f.w as f32).max(h as f32 / f.h as f32);
+                    w = ((f.w as f32 * scale).round() as i32).max(1);
+                    h = ((f.h as f32 * scale).round() as i32).max(1);
+                }
+                // The opposite edge stays.
+                let left = if x < 0 { f.right() - w } else { f.x };
+                let top = if y < 0 { f.bottom() - h } else { f.y };
+                (pixel_core::Rect::new(left, top, w, h), 0.0)
+            }
+        }
+    }
+}
+
+fn on_screen(r: pixel_core::Rect, origin: Pos2, cell: f32) -> Rect {
+    Rect::from_min_size(origin + vec2(r.x as f32, r.y as f32) * cell, vec2(r.w as f32, r.h as f32) * cell)
+}
+
+/// Where the handles of a selection are: just outside, so that small ones can
+/// still be moved.
+fn handles(area: Rect) -> Vec<(Handle, Pos2)> {
+    let r = area.expand(6.0);
+    let c = r.center();
+    let mut out = vec![(Handle::Turn, pos2(c.x, r.top() - TURN_GAP))];
+    for (x, px) in [(-1, r.left()), (0, c.x), (1, r.right())] {
+        for (y, py) in [(-1, r.top()), (0, c.y), (1, r.bottom())] {
+            let room = (x != 0 || area.width() >= 24.0) && (y != 0 || area.height() >= 24.0);
+            if (x, y) != (0, 0) && room {
+                out.push((Handle::Stretch(x, y), pos2(px, py)));
+            }
+        }
+    }
+    out
 }
 
 pub fn color32(c: Color) -> Color32 {
